@@ -81,7 +81,7 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
 
     @Test
     public void testCompressedIncrementalHeapBoundAndGrowthCap() throws Exception {
-        assertMemoryLeak(() -> {
+        assertMemoryLeakWithoutRssLimit(() -> {
             final long limit = CompressedOffsets.MAX_ALIGNED8_HEAP_SIZE;
             try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64);
                  IntHashJoinBuild build = new IntHashJoinBuild(true, 2, 8)) {
@@ -221,7 +221,7 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
 
     @Test
     public void testCompressedHeapBoundBeforeAllocationAndReuse() throws Exception {
-        assertMemoryLeak(() -> {
+        assertMemoryLeakWithoutRssLimit(() -> {
             final long limit = CompressedOffsets.MAX_ALIGNED8_HEAP_SIZE;
             Assert.assertThrows(IllegalArgumentException.class, () -> new IntHashJoinBuild(true, 2, limit + 1));
             RowIdPayloadSource payloads = new RowIdPayloadSource();
@@ -575,7 +575,7 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
 
     @Test
     public void testKeyCountHintBoundsWithoutCapping() throws Exception {
-        assertMemoryLeak(() -> {
+        assertMemoryLeakWithoutRssLimit(() -> {
             try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(1 << 20);
                  IntHashJoinBuild build = new IntHashJoinBuild(false, 64, 64);
                  RecordCursorFactory factory = select("SELECT x::INT k FROM long_sequence(1_000)");
@@ -1602,6 +1602,19 @@ public class IntHashJoinBuildTest extends AbstractCairoTest {
                 Assert.assertEquals(0, tracker.getUsed());
             }
         });
+    }
+
+    // Unsafe checks the global RSS limit before the query's tracker. A Bootstrap earlier in the
+    // same JVM sets that limit, by default to 90% of the machine's memory, and leaves it set: on
+    // a machine with less memory than these tests request, the RSS check rejects them first.
+    private static void assertMemoryLeakWithoutRssLimit(TestUtils.LeakProneCode code) throws Exception {
+        final long rssMemLimit = Unsafe.getRssMemLimit();
+        Unsafe.setRssMemLimit(0);
+        try {
+            assertMemoryLeak(code);
+        } finally {
+            Unsafe.setRssMemLimit(rssMemLimit);
+        }
     }
 
     private static IntList indexes(int... columns) {
