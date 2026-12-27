@@ -75,14 +75,6 @@ public abstract class AbstractReplicationTest extends AbstractBootstrapTest {
         TestUtils.assertEventually(() -> Assert.assertEquals(expected, select(replica, table)), 60);
     }
 
-    protected static int freePort() {
-        try (var socket = new java.net.ServerSocket(0, 0, java.net.InetAddress.getLoopbackAddress())) {
-            return socket.getLocalPort();
-        } catch (java.io.IOException e) {
-            throw new AssertionError("could not obtain a free port", e);
-        }
-    }
-
     protected static ReplicatedCairoEngine.EngineRole role(TestServerMain server) {
         return ((ReplicatedCairoEngine) server.getEngine()).getRole();
     }
@@ -181,22 +173,20 @@ public abstract class AbstractReplicationTest extends AbstractBootstrapTest {
     }
 
     /**
-     * Writes server.conf for a node; {@code role} may be none, primary or replica.
+     * Writes server.conf for a node; {@code role} may be none, primary or replica. The node binds port 0
+     * everywhere, so the system picks the ports as it binds them: a port picked here, before the start, could
+     * be taken by then. A test asks the running server for them, see {@code ServerMain.getHttpServerPort()}.
      */
     protected void writeConfiguration(String serverRoot, String role, String... extra) throws Exception {
-        final int httpPort = freePort();
-        final int httpMinPort = freePort();
-        final int pgPort = freePort();
-        final int ilpPort = freePort();
         TestUtils.createTestPath(serverRoot);
         final List<String> settings = new ArrayList<>();
         Collections.addAll(
                 settings,
-                PropertyKey.HTTP_BIND_TO.getPropertyPath() + "=127.0.0.1:" + httpPort,
-                PropertyKey.HTTP_MIN_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:" + httpMinPort,
-                PropertyKey.PG_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:" + pgPort,
-                PropertyKey.LINE_TCP_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:" + ilpPort,
-                PropertyKey.LINE_UDP_BIND_TO.getPropertyPath() + "=127.0.0.1:" + ilpPort,
+                PropertyKey.HTTP_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.HTTP_MIN_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.PG_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.LINE_TCP_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.LINE_UDP_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
                 PropertyKey.CAIRO_WAL_ENABLED_DEFAULT.getPropertyPath() + "=true",
                 // what every node that can become primary is to run with; a later setting in extra wins
                 PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=adaptive",
@@ -207,6 +197,6 @@ public abstract class AbstractReplicationTest extends AbstractBootstrapTest {
                 PropertyKey.REPLICATION_REPLICA_POLL_INTERVAL.getPropertyPath() + "=50"
         );
         Collections.addAll(settings, extra);
-        createDummyConfiguration(httpPort, httpMinPort, pgPort, ilpPort, serverRoot, settings.toArray(new String[0]));
+        createDummyConfiguration(0, 0, 0, 0, serverRoot, settings.toArray(new String[0]));
     }
 }

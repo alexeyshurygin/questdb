@@ -27,6 +27,8 @@ package io.questdb.test.tls;
 import io.questdb.Bootstrap;
 import io.questdb.PropertyKey;
 import io.questdb.client.Sender;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
@@ -100,10 +102,11 @@ public class TlsServerTest extends AbstractBootstrapTest {
         super.setUp();
         // OS-assigned free ports, not the base class's fixed range: a fixed port can collide with another
         // listener on the host (a tunnel to a real server, for one) and the test would talk to that instead
-        httpPort = freePort();
-        httpMinPort = freePort();
-        pgPort = freePort();
-        ilpPort = freePort();
+        final int[] ports = freePorts(4);
+        httpPort = ports[0];
+        httpMinPort = ports[1];
+        pgPort = ports[2];
+        ilpPort = ports[3];
         writeConfiguration(
                 "tls.enabled=true",
                 "tls.cert.path=" + certPath,
@@ -496,11 +499,22 @@ public class TlsServerTest extends AbstractBootstrapTest {
         }
     }
 
-    private static int freePort() {
-        try (var socket = new java.net.ServerSocket(0, 0, java.net.InetAddress.getLoopbackAddress())) {
-            return socket.getLocalPort();
+    // Different free ports. Each probe stays open until every port is picked: once it is closed, the system may
+    // hand its port out again, which it does on Linux in about one of 1,200 sets of four.
+    private static int[] freePorts(int count) {
+        final ObjList<java.net.ServerSocket> probes = new ObjList<>();
+        try {
+            final int[] ports = new int[count];
+            for (int i = 0; i < count; i++) {
+                final var probe = new java.net.ServerSocket(0, 0, java.net.InetAddress.getLoopbackAddress());
+                probes.add(probe);
+                ports[i] = probe.getLocalPort();
+            }
+            return ports;
         } catch (java.io.IOException e) {
-            throw new AssertionError("could not obtain a free port", e);
+            throw new AssertionError("could not obtain free ports", e);
+        } finally {
+            Misc.freeObjListIfCloseable(probes);
         }
     }
 

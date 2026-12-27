@@ -111,14 +111,6 @@ public class ReplicationServerTest extends AbstractBootstrapTest {
         TestUtils.assertEventually(() -> Assert.assertEquals(role, ((ReplicatedCairoEngine) server.getEngine()).getRole()), 60);
     }
 
-    private static int freePort() {
-        try (var socket = new java.net.ServerSocket(0, 0, java.net.InetAddress.getLoopbackAddress())) {
-            return socket.getLocalPort();
-        } catch (java.io.IOException e) {
-            throw new AssertionError("could not obtain a free port", e);
-        }
-    }
-
     private static String select(TestServerMain server, String table) {
         final StringSink sink = new StringSink();
         try {
@@ -141,18 +133,15 @@ public class ReplicationServerTest extends AbstractBootstrapTest {
     }
 
     private void writeConfiguration(String serverRoot, String role) throws Exception {
-        final int httpPort = freePort();
-        final int httpMinPort = freePort();
-        final int pgPort = freePort();
-        final int ilpPort = freePort();
         TestUtils.createTestPath(serverRoot);
+        // port 0 everywhere: the system picks each port as the server binds it, so none can be taken before
         createDummyConfiguration(
-                httpPort, httpMinPort, pgPort, ilpPort, serverRoot,
-                PropertyKey.HTTP_BIND_TO.getPropertyPath() + "=127.0.0.1:" + httpPort,
-                PropertyKey.HTTP_MIN_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:" + httpMinPort,
-                PropertyKey.PG_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:" + pgPort,
-                PropertyKey.LINE_TCP_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:" + ilpPort,
-                PropertyKey.LINE_UDP_BIND_TO.getPropertyPath() + "=127.0.0.1:" + ilpPort,
+                0, 0, 0, 0, serverRoot,
+                PropertyKey.HTTP_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.HTTP_MIN_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.PG_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.LINE_TCP_NET_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
+                PropertyKey.LINE_UDP_BIND_TO.getPropertyPath() + "=127.0.0.1:0",
                 PropertyKey.CAIRO_WAL_ENABLED_DEFAULT.getPropertyPath() + "=true",
                 PropertyKey.REPLICATION_ROLE.getPropertyPath() + '=' + role,
                 PropertyKey.REPLICATION_OBJECT_STORE.getPropertyPath() + "=fs::root=" + storeRoot + ';',
