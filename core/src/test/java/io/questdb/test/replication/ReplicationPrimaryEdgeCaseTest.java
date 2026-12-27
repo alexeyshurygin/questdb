@@ -27,14 +27,17 @@ package io.questdb.test.replication;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CheckpointListener;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ex.PoolClosedException;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -644,6 +647,75 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testFailedLogFlushBeforeAnUploadIsNotRetried() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("log-flush");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            // the group window never ends in this test: no writer flushes the log, the upload has to
+            final LogFlushFaultFilesFacade ff = new LogFlushFaultFilesFacade();
+            final Supplier<CairoConfiguration> configuration = () -> new DefaultTestCairoConfiguration(dir + File.separator + "db", dir) {
+                @Override
+                public long getAdaptiveCommitGroupWindowUs() {
+                    return 3_600_000_000L;
+                }
+
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.ADAPTIVE;
+                }
+
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            final ReplicationConfigurationImpl config = config(dir, ReplicationRole.PRIMARY).setKeepaliveInterval(200).setRetryInterval(10);
+            try (Node node = newNode(config, store, configuration.get(), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                TestUtils.assertEventually(() -> Assert.assertEquals(0, entry(readIndex(store), "t").getLastTxn()), WAIT_SECONDS);
+            }
+            final AtomicInteger durabilityFailures = new AtomicInteger();
+            // after a restart the table's durable frontier is unset until a writer flushes the log
+            try (Node node = newNode(config, store, configuration.get(), failure -> durabilityFailures.incrementAndGet())) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                final TableToken token = node.engine.verifyTableName("t");
+                final WalWriter writer = node.engine.getWalWriter(token);
+                ff.arm();
+                final TableWriter.Row row = writer.newRow(1_704_067_200_000_000L);
+                row.putLong(1, 1);
+                row.append();
+                writer.commit();
+                TestUtils.assertEventually(() -> Assert.assertEquals(1, ff.getFaultCount()), WAIT_SECONDS);
+                // The failure stops the server. This engine lives on, and the next flush of the log would
+                // succeed: the system reports a lost write once. The record may still be lost, so the
+                // transaction does not go up, however many rounds follow.
+                TestUtils.assertEventually(() -> Assert.assertEquals(1, durabilityFailures.get()), WAIT_SECONDS);
+                Assert.assertTrue(node.engine.isDurabilityFailed());
+                final long sequence = readIndex(store).getSequence();
+                TestUtils.assertEventually(() -> Assert.assertTrue(readIndex(store).getSequence() >= sequence + 5), WAIT_SECONDS);
+                Assert.assertEquals(1, node.engine.getTableSequencerAPI().lastTxn(token));
+                Assert.assertEquals(0, node.service.getUploadedTxn(token));
+                Assert.assertEquals(0, entry(readIndex(store), "t").getLastTxn());
+                Assert.assertEquals(1, ff.getFaultCount());
+                // the writer promised to flush what it committed, and cannot any more
+                try {
+                    writer.close();
+                    Assert.fail("the engine is poisoned");
+                } catch (CairoError e) {
+                    TestUtils.assertContains(e.getMessage(), "engine is poisoned by a failed durability barrier");
+                }
+            }
+            // the stop did not send it either, nor claim that the store is complete
+            Assert.assertEquals(0, entry(readIndex(store), "t").getLastTxn());
+            Assert.assertFalse(readIndex(store).isReleased());
+        });
+    }
+
+    @Test
     public void testFailedOpenAtPromotionFencesWithoutStoppingTheEngine() throws Exception {
         assertPromotionFlushFailure(false);
     }
@@ -987,6 +1059,80 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testLeaseLostDuringThePromotionFlushIsWaitedForAgain() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("flush-deposed");
+            createAppliedTables(dir, "t");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            allowPromotion(dir);
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                final long foreignEpoch;
+                try (TableWriter ignore = node.engine.getWriterUnsafe(node.engine.verifyTableName("t"), "test")) {
+                    node.service.start();
+                    awaitPromotionFlushWait(node, "t");
+                    Assert.assertEquals(node.service.getInstanceId(), readIndex(store).getOwnerInstanceId());
+                    // another primary takes the store over while this node waits to flush the table
+                    foreignEpoch = takeOver(store, "another-primary");
+                    // The next renewal finds out. The node gives the flush up, although the writer is still busy,
+                    // and waits for the lease like any other node that is not the primary.
+                    TestUtils.assertEventually(() -> TestUtils.assertContains(node.service.getStatus(), "waiting for lease, owner=another-primary"), WAIT_SECONDS);
+                    Assert.assertEquals(EngineRole.PRIMARY_CATCHUP, node.engine.getRole());
+                    Assert.assertNull(node.engine.getFenceReason());
+                    Assert.assertEquals(-1, node.service.getPromotionFlushedTableCount());
+                    Assert.assertEquals("another-primary", readIndex(store).getOwnerInstanceId());
+                }
+                // the other primary is never heard of again: its lease runs out, and this node takes over
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                final ReplicationIndex index = readIndex(store);
+                Assert.assertEquals(node.service.getInstanceId(), index.getOwnerInstanceId());
+                Assert.assertEquals(foreignEpoch + 1, index.getEpoch());
+                Assert.assertEquals(1, node.service.getPromotionFlushedTableCount());
+                // one lease keeper serves both takeovers
+                Assert.assertEquals(1, Thread.getAllStackTraces().keySet().stream().filter(t -> KEEPER_THREAD.equals(t.getName())).count());
+            }
+        });
+    }
+
+    @Test
+    public void testLongPromotionFlushKeepsTheLeaseAndTheOtherWriters() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("long-flush");
+            createAppliedTables(dir, "t", "u", "v");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final ReplicationConfigurationImpl config = config(dir, ReplicationRole.PRIMARY).setKeepaliveInterval(200);
+            try (Node node = newNode(config, store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                // the coordinator sends nothing while it waits, and that is no stall
+                node.service.setStallLimitForTesting(100);
+                try (TableWriter ignore = node.engine.getWriterUnsafe(node.engine.verifyTableName("t"), "test")) {
+                    node.service.start();
+                    awaitPromotionFlushWait(node, "t");
+                    // The lease lasts three keepalive intervals. The node waits for the writer for ten and more,
+                    // and renews the lease all along: no other node may take the store over meanwhile.
+                    final long sequence = readIndex(store).getSequence();
+                    TestUtils.assertEventually(() -> Assert.assertTrue(readIndex(store).getSequence() >= sequence + 10), WAIT_SECONDS);
+                    Assert.assertEquals(EngineRole.PRIMARY_CATCHUP, node.engine.getRole());
+                    Assert.assertEquals(node.service.getInstanceId(), readIndex(store).getOwnerInstanceId());
+                    Assert.assertEquals(1, readIndex(store).getEpoch());
+                    // the flush holds no writer while it waits for this one: the WAL of the other tables applies
+                    for (String table : new String[]{"u", "v"}) {
+                        try (TableWriter writer = node.engine.getWriterUnsafe(node.engine.verifyTableName(table), "test")) {
+                            Assert.assertEquals(1, writer.getSeqTxn());
+                        }
+                    }
+                    node.service.setStallLimitForTesting(60_000);
+                }
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                Assert.assertFalse(node.engine.isLeaseLapsed());
+                Assert.assertEquals(3, node.service.getPromotionFlushedTableCount());
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitUploaded(node, "t", 2);
+            }
+        });
+    }
+
+    @Test
     public void testOwnerThatAppearsBeforeTheTakeoverIsWaitedFor() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String dir = newDir("owner-appears");
@@ -1093,6 +1239,47 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
                     Assert.assertEquals(2, unsyncedFromAtUpload.get());
                     Assert.assertEquals(1, entry(readIndex(memory), "t").getLastTxn());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testPromotionFlushIsNextInLineForABusyWriter() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("flush-backlog");
+            // a node that stopped with WAL left to apply
+            try (CairoEngine engine = new CairoEngine(newConfiguration(dir, CommitMode.NOSYNC, null))) {
+                engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                engine.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+            }
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                final TableToken token = node.engine.verifyTableName("t");
+                final SeqTxnTracker tracker = node.engine.getTableSequencerAPI().getTxnTracker(token);
+                try (TableWriter writer = node.engine.getWriterUnsafe(token, "test")) {
+                    node.service.start();
+                    awaitPromotionFlushWait(node, "t");
+                    // A WAL apply job with a backlog takes the writer back as soon as it returned it, and would
+                    // keep the flush waiting to the end of the backlog. While the flush waits, the job is told
+                    // that another apply has the table, whoever holds the writer.
+                    assertWriterRefused(node.engine, token, TableUtils.WAL_2_TABLE_WRITE_REASON, TableUtils.WAL_2_TABLE_WRITE_REASON);
+                    assertWriterRefused(node.engine, token, "another reason", "test");
+                    TestUtils.drainWalQueue(node.engine);
+                    Assert.assertFalse(tracker.isSuspended());
+                    Assert.assertEquals(0, writer.getSeqTxn());
+                }
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                Assert.assertEquals(1, node.service.getPromotionFlushedTableCount());
+                // and is told to come back once the flush is through
+                try (ApplyWal2TableJob job = new ApplyWal2TableJob(node.engine, 0)) {
+                    job.drain(0);
+                }
+                try (TableReader reader = node.engine.getReader(token)) {
+                    Assert.assertEquals(2, reader.size());
+                }
+                Assert.assertFalse(tracker.isSuspended());
             }
         });
     }
@@ -1752,8 +1939,24 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
         });
     }
 
+    private static void assertWriterRefused(CairoEngine engine, TableToken token, String lockReason, String expectedReason) {
+        try (TableWriter ignore = engine.getWriterUnsafe(token, lockReason)) {
+            Assert.fail("expected a busy table writer");
+        } catch (EntryUnavailableException e) {
+            Assert.assertEquals(expectedReason, e.getReason());
+        }
+    }
+
     private static void await(CountDownLatch latch) throws InterruptedException {
         Assert.assertTrue("timed out", latch.await(WAIT_SECONDS, TimeUnit.SECONDS));
+    }
+
+    // waits until the node holds the lease and its promotion flush waits for the writer of the table
+    private static void awaitPromotionFlushWait(Node node, String table) throws Exception {
+        TestUtils.assertEventually(() -> Assert.assertEquals(
+                "primary catching up: waiting for the writer of table " + table + " to flush the table",
+                node.service.getStatus()
+        ), WAIT_SECONDS);
     }
 
     private static void awaitRole(ReplicatedCairoEngine engine, EngineRole role) throws Exception {
@@ -1786,6 +1989,17 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
             }
         }
         return threads;
+    }
+
+    // a database from before replication: tables with one row in one transaction, applied
+    private static void createAppliedTables(String installRoot, String... tables) throws Exception {
+        try (CairoEngine engine = new CairoEngine(newConfiguration(installRoot, CommitMode.NOSYNC, null))) {
+            for (String table : tables) {
+                engine.execute("CREATE TABLE " + table + " (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                engine.execute("INSERT INTO " + table + " VALUES ('2024-01-01', 1)");
+            }
+            TestUtils.drainWalQueue(engine);
+        }
     }
 
     // the first entry of the table in the index; a name can be listed twice, a dropped table and its successor
@@ -1960,6 +2174,25 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
         return t;
     }
 
+    // replaces the owner of the index as another node's takeover does, and returns the epoch of that takeover
+    private static long takeOver(ObjectStore store, String owner) {
+        try (IndexClient client = new IndexClient(store, true)) {
+            while (true) {
+                final ReplicationIndex idx = client.read();
+                Assert.assertNotNull(idx);
+                final long epoch = idx.getEpoch() + 1;
+                idx.setOwner(owner, epoch, idx.getRenewedAt() + 1, idx.getSequence() + 1, false);
+                try {
+                    client.write(idx, 1);
+                    return epoch;
+                } catch (ObjectStoreException e) {
+                    // the owner renewed its lease between the read and the write
+                    Assert.assertEquals(ObjectStoreException.Kind.PRECONDITION_FAILED, e.getKind());
+                }
+            }
+        }
+    }
+
     // a thread that cannot start, as when the process ran out of native threads
     private static Thread unstartableThread(Runnable r) {
         return new Thread(r) {
@@ -2024,6 +2257,29 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
 
         private void arm() {
             isArmed = true;
+        }
+
+        private int getFaultCount() {
+            return faultCount.get();
+        }
+    }
+
+    // fails, once armed, one flush that an upload of the replication service runs
+    private static final class LogFlushFaultFilesFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private final AtomicBoolean isArmed = new AtomicBoolean();
+
+        @Override
+        public void fdatasync(long fd) {
+            if (isThread(WORKER_THREAD) && isArmed.compareAndSet(true, false)) {
+                faultCount.incrementAndGet();
+                throw CairoException.dataSyncFailureOfFd(this, fd, 5, "fdatasync", "injected fdatasync failure");
+            }
+            super.fdatasync(fd);
+        }
+
+        private void arm() {
+            isArmed.set(true);
         }
 
         private int getFaultCount() {

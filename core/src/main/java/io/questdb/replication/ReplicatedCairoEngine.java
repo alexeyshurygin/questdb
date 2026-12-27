@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CheckpointListener;
 import io.questdb.cairo.CreateTableResult;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
@@ -93,6 +94,8 @@ public class ReplicatedCairoEngine extends CairoEngine {
     // the threads of the replication service; close() frees nothing while one of them may still run
     private volatile @Nullable ReplicationThreads replicationThreads;
     private volatile EngineRole role;
+    // the table whose writer the WAL apply job is not to take, null when there is none
+    private volatile @Nullable TableToken walApplyPausedTable;
 
     public ReplicatedCairoEngine(
             CairoConfiguration configuration,
@@ -342,6 +345,20 @@ public class ReplicatedCairoEngine extends CairoEngine {
     }
 
     /**
+     * Tells the WAL apply job that the writer of the paused table is busy, see
+     * {@link #setWalApplyPausedTable(TableToken)}.
+     */
+    @Override
+    public TableWriter getWriterUnsafe(TableToken tableToken, @NotNull String lockReason) {
+        final TableToken paused = walApplyPausedTable;
+        if (paused != null && TableUtils.WAL_2_TABLE_WRITE_REASON.equals(lockReason) && paused.getDirName().equals(tableToken.getDirName())) {
+            // the reason another apply job would give: this one then leaves the table to it
+            throw EntryUnavailableException.instance(TableUtils.WAL_2_TABLE_WRITE_REASON);
+        }
+        return super.getWriterUnsafe(tableToken, lockReason);
+    }
+
+    /**
      * A replicated table stays a WAL table: its conversion would delete the sequencer and the WAL that
      * the object store continues from, with whatever was not uploaded yet, and leave the replicas with
      * a copy that nothing updates. To make such a table non-WAL, drop it and create it again.
@@ -478,6 +495,16 @@ public class ReplicatedCairoEngine extends CairoEngine {
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Keeps the WAL apply job from taking the writer of one table, so that a caller waiting for that writer
+     * gets it once the apply in progress returns it. The job forgets a table it finds busy: whoever ends the
+     * pause, by passing null or another table, sends {@link #notifyWalTxnCommitted(TableToken)} for the table
+     * afterwards.
+     */
+    public void setWalApplyPausedTable(@Nullable TableToken tableToken) {
+        this.walApplyPausedTable = tableToken;
     }
 
     // Live views are node-local derived data: every node refreshes its own, so they stay writable.

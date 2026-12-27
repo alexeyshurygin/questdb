@@ -44,6 +44,7 @@ import org.jetbrains.annotations.NotNull;
  * Not thread-safe.
  */
 public class TxnLogReader implements QuietCloseable {
+    private static final int CREATE_TIMESTAMP_OFFSET = 12;
     private static final int HEADER_PART_SIZE_OFFSET = 20;
     private static final int HEADER_SIZE = 76;
     private static final int MAX_TXN_OFFSET = 4;
@@ -83,6 +84,14 @@ public class TxnLogReader implements QuietCloseable {
         metaIndexFd = closeFd(metaIndexFd);
         metaDataFd = closeFd(metaDataFd);
         partId = -1;
+    }
+
+    /**
+     * When the sequencer was created. A table converted to non-WAL and back gets a new one.
+     */
+    public long getCreateTimestamp() {
+        read(logFd, CREATE_TIMESTAMP_OFFSET, 8, WalUtils.TXNLOG_FILE_NAME);
+        return Unsafe.getUnsafe().getLong(scratch);
     }
 
     /**

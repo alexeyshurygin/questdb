@@ -28,7 +28,9 @@ package io.questdb.test.replication;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.griffin.SqlException;
+import io.questdb.replication.ReplicatedCairoEngine;
 import io.questdb.replication.ReplicatedCairoEngine.EngineRole;
+import io.questdb.replication.ReplicationService;
 import io.questdb.replication.ReplicationWalDirectoryPolicy;
 import io.questdb.replication.StoreKeys;
 import io.questdb.replication.codec.IndexTable;
@@ -297,6 +299,107 @@ public class ReplicationDataTest extends AbstractReplicationTest {
                 awaitRole(primary, EngineRole.PRIMARY);
                 primary.execute("INSERT INTO t (ts, v) VALUES ('2024-03-01', 99)");
                 awaitSame(primary, replica, "t");
+            }
+        });
+    }
+
+    @Test
+    public void testPromotionRefusesACopyFromBeforeAConversionToWal() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String p = nodeRoot("p");
+            final String r = nodeRoot("r");
+            writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("CREATE TABLE c (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                primary.execute("INSERT INTO c VALUES ('2024-01-01', 1)");
+            }
+            // the other node starts from a copy in which the table is not a WAL table yet
+            copyTree(p + File.separator + "db", r + File.separator + "db");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("ALTER TABLE c SET TYPE WAL");
+            }
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("INSERT INTO c VALUES ('2024-01-02', 2)");
+                awaitUploaded(primary, "c");
+                TestUtils.assertEventually(() -> Assert.assertEquals(1, liveEntry(readIndex(), "c").getLastTxn()), 60);
+            }
+            final ReplicationIndex released = readIndex();
+            Assert.assertTrue(released.isReleased());
+
+            // promoted, it would end the history of the table and drop the row its copy lacks
+            writeConfiguration(r, "primary");
+            allowPromotion(r);
+            try (TestServerMain node = start(r)) {
+                awaitRole(node, EngineRole.FENCED);
+                TestUtils.assertContains(
+                        ((ReplicatedCairoEngine) node.getEngine()).getFenceReason(),
+                        "this node's copy of a table is not the one the object store holds [table=c, dirName="
+                                + liveEntry(released, "c").getDirName() + ", isWal=false, storeLastTxn=1]; bootstrap this node from a checkpoint copy"
+                );
+                node.assertSql("SELECT count() n FROM c", "n\n1\n");
+            }
+            final ReplicationIndex untouched = readIndex();
+            Assert.assertEquals(released.getSequence(), untouched.getSequence());
+            Assert.assertEquals(released.getOwnerInstanceId(), untouched.getOwnerInstanceId());
+            Assert.assertEquals(1, liveEntry(untouched, "c").getLastTxn());
+            Assert.assertTrue(Files.exists(Paths.get(r, ReplicationService.MIGRATE_PRIMARY_FILE)));
+        });
+    }
+
+    @Test
+    public void testReplicaKeepsItsRowsWhenATableRestartsItsHistory() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String p = nodeRoot("p");
+            final String r = nodeRoot("r");
+            writeConfiguration(p, "primary");
+            writeConfiguration(r, "replica");
+            try (TestServerMain primary = start(p); TestServerMain replica = start(r)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                primary.execute("CREATE TABLE o (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                primary.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                primary.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                primary.execute("INSERT INTO o VALUES ('2024-01-01', 1)");
+                awaitSame(primary, replica, "t");
+                awaitSame(primary, replica, "o");
+            }
+            // With replication off the table becomes a non-WAL table and a WAL table again, and takes two
+            // transactions: as many as the replica holds of its first history.
+            writeConfiguration(p, "none");
+            try (TestServerMain plain = start(p)) {
+                plain.execute("ALTER TABLE t SET TYPE BYPASS WAL");
+            }
+            try (TestServerMain plain = start(p)) {
+                plain.execute("ALTER TABLE t SET TYPE WAL");
+            }
+            try (TestServerMain plain = start(p)) {
+                plain.execute("INSERT INTO t VALUES ('2024-01-03', 3)");
+                plain.execute("INSERT INTO t VALUES ('2024-01-04', 4)");
+                awaitApplied(plain, "t");
+            }
+            writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p); TestServerMain replica = start(r)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                awaitRole(replica, EngineRole.REPLICA);
+                primary.execute("INSERT INTO t VALUES ('2024-01-05', 5)");
+                awaitUploaded(primary, "t");
+                TestUtils.assertEventually(() -> Assert.assertEquals(3, liveEntry(readIndex(), "t").getLastTxn()), 60);
+                // the replica reads an index that names the transaction, and one more round ends after that one
+                for (int i = 2; i < 4; i++) {
+                    primary.execute("INSERT INTO o VALUES ('2024-01-0" + i + "', " + i + ")");
+                    awaitSame(primary, replica, "o");
+                }
+                // transaction 3 of the new history does not continue transaction 2 of the old one
+                Assert.assertEquals(2, replica.getEngine().getTableSequencerAPI().lastTxn(replica.getEngine().verifyTableName("t")));
+                replica.assertSql("SELECT ts, v FROM t ORDER BY ts", """
+                        ts\tv
+                        2024-01-01T00:00:00.000000Z\t1
+                        2024-01-02T00:00:00.000000Z\t2
+                        """);
+                primary.assertSql("SELECT count() n FROM t", "n\n5\n");
             }
         });
     }

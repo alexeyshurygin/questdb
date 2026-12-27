@@ -44,7 +44,9 @@ writes again, from the object store, the WAL data of every transaction it had
 replayed and not yet applied to its tables, so a power loss between the two
 does not leave a table suspended. And a node that becomes the primary under
 `adaptive` flushes the files and the sequencer log of every replicated table
-once before it admits writes; if that flush fails, the server stops.
+once before it admits writes; if that flush fails, the server stops. The flush
+waits for the WAL apply in progress on each table and holds back the next one;
+the node renews its lease meanwhile.
 
 The `access_key_id`/`secret_access_key`/`session_token` keys of the store string
 are optional. Without them the S3 client reads `AWS_ACCESS_KEY_ID`,
@@ -76,8 +78,24 @@ The S3 bucket:
   write through SQL and WAL writers, the Docker suite through SQL and ILP over
   HTTPS.
 - `ATTACH PARTITION` and `DETACH PARTITION` replicate as commands only: no
-  partition files travel. Converting a table to or from WAL is not replicated.
-  `ALTER TABLE ... REBASE WAL` is refused on a replicated node.
+  partition files travel. `ALTER TABLE ... REBASE WAL` is refused on a
+  replicated node.
+- Converting a table to or from WAL is not replicated:
+  - `ALTER TABLE ... SET TYPE WAL` on a primary takes effect at its next start,
+    and the table replicates from its next transaction. The rows it held before
+    are not in the store, so a replica needs a checkpoint copy taken after the
+    conversion. Without one the replica logs that the table stopped replicating.
+  - `ALTER TABLE ... SET TYPE BYPASS WAL` is refused for a replicated table. To
+    make it non-WAL, drop it and create it again. A request left by a run with
+    replication off is cancelled at the next start with replication on.
+  - A table converted to non-WAL while replication was off leaves replication:
+    the store's history of it ends at the primary's next start, replicas keep
+    the rows they have and get nothing more for it, and the cleaner deletes the
+    history after `replication.primary.cleaner.dropped.table.cooloff`. If the
+    table was also converted back to WAL, it starts a new history and replicas
+    need a new checkpoint copy. Only the store's own primary that lacks nothing
+    the store holds may end a history this way; any other node is refused
+    (guardrail 7).
 - Not in this version: views, materialized views, live views and non-WAL
   tables. They stay local to the node that created them, and a replica refuses
   to create a view or a materialized view. A primary logs an advisory for the
@@ -184,7 +202,9 @@ them.
    holds, takes the lease, and catches up again before it opens writes. While
    the store is unreachable it stays read-only and keeps trying. A table the
    node dropped before the drop reached the store is not created again: the
-   drop goes up with the rest of the node's local tail.
+   drop goes up with the rest of the node's local tail. A node that cannot
+   build one of the store's tables, or finds one of its objects missing in five
+   attempts, fences itself instead of opening writes without the table.
 6. **Promotion guard.** A node started as primary takes a store over by itself
    only when it is that store's own primary coming back: the index names it as
    the owner and holds nothing the node lacks. Any other node (a replica being
@@ -198,10 +218,12 @@ them.
 7. **Divergence check.** A node compares its history with the store's before
    it extends either. A node starting as primary that holds a different
    transaction at the same number (a crashed primary with transactions it never
-   uploaded, after a failover) fences itself and uploads none of it. On a
-   replica, the table that differs stops replicating and the log says so; the
-   node stays a replica and keeps serving its local rows of that table, so it
-   must be re-seeded.
+   uploaded, after a failover) fences itself and uploads none of it. So does a
+   node whose copy of a table is not the store's table at all: a copy from
+   before the table's conversion to WAL, or a table of its own that got the same
+   directory name. The fence reason names the table. On a replica, the table
+   that differs stops replicating and the log says so; the node stays a replica
+   and keeps serving its local rows of that table, so it must be re-seeded.
 8. **DataID.** A node only joins a store of the same database. A replica adopts
    the store's DataID; an empty node starting as primary does too.
 9. **Gap check.** A replica that needs transactions the store no longer holds

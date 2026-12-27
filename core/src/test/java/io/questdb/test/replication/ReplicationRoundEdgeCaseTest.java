@@ -25,6 +25,7 @@
 
 package io.questdb.test.replication;
 
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
@@ -983,6 +984,71 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testNodeRolledBackPastAConversionIsBehindItsOwnStore() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final String oldKey;
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                awaitUploaded(node, store, "t", 1);
+                oldKey = entry(readIndex(store), "t").getKey();
+            }
+            // the node as it was: the same instance, with the table as it is before its conversions
+            copyTree(nodeDir("p"), nodeDir("p-then"));
+            // with replication off the table becomes a non-WAL table and a WAL table again, with a new history
+            convertTable("p", "t", "BYPASS WAL");
+            convertTable("p", "t", "WAL");
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                TestUtils.assertEventually(() -> {
+                    final IndexTable live = liveEntry(readIndex(store), "t");
+                    Assert.assertNotNull(live);
+                    Assert.assertNotEquals(oldKey, live.getKey());
+                    Assert.assertEquals(1, live.getLastTxn());
+                }, 30);
+            }
+            // the cleaner removed the history that ended, a cooloff after it did
+            final ReplicationIndex cleaned = readIndex(store);
+            for (int i = cleaned.getTables().size() - 1; i > -1; i--) {
+                if (cleaned.getTables().getQuick(i).isDropped()) {
+                    Assert.assertEquals(oldKey, cleaned.getTables().getQuick(i).getKey());
+                    cleaned.removeTable(i);
+                }
+            }
+            Assert.assertEquals(1, cleaned.getTables().size());
+            putIndex(store, cleaned);
+
+            // Its disk is rolled back. The node owns the store, and its copy of the table is another table by
+            // transaction numbers and create timestamp, but the older one: it does not take the store over
+            // unasked, which would end the table's history.
+            copyTree(nodeDir("p-then"), nodeDir("p"));
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.FENCED);
+                TestUtils.assertContains(node.engine.getFenceReason(), "this node is behind the object store [table=t]");
+            }
+            assertSameIndex(cleaned, readIndex(store));
+            // nor when it is asked to: no transaction of the store continues this copy
+            copyTree(nodeDir("p-then"), nodeDir("p"));
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                allowPromotion(node);
+                node.service.start();
+                awaitRole(node, EngineRole.FENCED);
+                TestUtils.assertContains(node.engine.getFenceReason(), "this node's copy of a table is not the one the object store holds [table=t, dirName="
+                        + node.engine.verifyTableName("t").getDirName() + ", isWal=true, storeLastTxn=1]; bootstrap this node from a checkpoint copy");
+                Assert.assertTrue(Files.exists(node.marker()));
+            }
+            assertSameIndex(cleaned, readIndex(store));
+            Assert.assertFalse(entry(readIndex(store), "t").isDropped());
+        });
+    }
+
+    @Test
     public void testNodeThatStillHoldsATableTheStoreDroppedIsBehindIt() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final MemoryObjectStore store = new MemoryObjectStore();
@@ -1144,6 +1210,77 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testPromotionFencesWithoutATableTheStoreCannotDeliver() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            // The store's index names a live table from its first transaction on, and the store holds none of
+            // the table's objects: no create manifest, no transaction log.
+            final ReplicationIndex idx = foreignIndex(3, true);
+            final IndexTable lost = new IndexTable().of(999, 1_700_000_000_000_000L, "lost~999", "lost", IndexTable.KIND_TABLE, 1_000);
+            lost.setFirstTxn(1);
+            lost.setLastTxn(2);
+            idx.addTable(lost);
+            putIndex(store, idx);
+            final AtomicInteger manifestRequests = new AtomicInteger();
+            store.setFaultHook((op, key) -> {
+                if (op.equals("get") && key.equals(StoreKeys.create(lost.getKey()))) {
+                    manifestRequests.incrementAndGet();
+                }
+            });
+            try (Node node = newNode("b", primaryConfig(), store)) {
+                allowPromotion(node);
+                node.service.start();
+                // a writable primary without the table would leave the replicas with a table nobody continues
+                awaitRole(node, EngineRole.FENCED);
+                Assert.assertEquals("tables could not catch up with the object store; see the log", node.engine.getFenceReason());
+                // it asked again before it gave up
+                Assert.assertEquals(5, manifestRequests.get());
+                Assert.assertNull(node.engine.getTableTokenIfExists("lost"));
+                Assert.assertEquals(0, store.getPutCount());
+                Assert.assertTrue(Files.exists(node.marker()));
+                assertSameIndex(idx, readIndex(store));
+            }
+        });
+    }
+
+    @Test
+    public void testPromotionWaitsForAnObjectThatIsMissingAtFirst() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (Node a = newNode("a", primaryConfig(), store)) {
+                a.service.start();
+                awaitRole(a, EngineRole.PRIMARY);
+                a.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                a.engine.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                a.engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitUploaded(a, store, "t", 2);
+            }
+            // the store shows the index and not yet the table's create manifest, which appears after two misses
+            final String createKey = StoreKeys.create(entry(readIndex(store), "t").getKey());
+            final byte[] manifest = store.getBytes(createKey);
+            Assert.assertNotNull(manifest);
+            store.delete(createKey);
+            final AtomicInteger requests = new AtomicInteger();
+            store.setFaultHook((op, key) -> {
+                if (op.equals("get") && key.equals(createKey) && requests.incrementAndGet() == 3) {
+                    store.putRaw(createKey, manifest);
+                }
+            });
+            try (Node b = newNode("b", primaryConfig(), store)) {
+                allowPromotion(b);
+                b.service.start();
+                awaitRole(b, EngineRole.PRIMARY);
+                Assert.assertTrue(String.valueOf(requests.get()), requests.get() >= 3);
+                // writable, with everything the store holds
+                Assert.assertEquals(2, b.engine.getTableSequencerAPI().lastTxn(b.engine.verifyTableName("t")));
+                b.engine.execute("INSERT INTO t VALUES ('2024-01-03', 3)");
+                awaitUploaded(b, store, "t", 3);
+                Assert.assertFalse(entry(readIndex(store), "t").isDropped());
+            }
+        });
+    }
+
+    @Test
     public void testReleaseRefusedByTheStoreLeavesTheLeaseHeld() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final MemoryObjectStore store = new MemoryObjectStore();
@@ -1252,6 +1389,74 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 Assert.assertTrue(index.isReleased());
                 Assert.assertEquals(1, entry(index, "t").getLastTxn());
             }
+        });
+    }
+
+    @Test
+    public void testStopDuringTheCatchUpOfATakeoverLeavesTheStoreAlone() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final ReplicationIndex first;
+            try (Node a = newNode("a", primaryConfig(), store)) {
+                a.service.start();
+                awaitRole(a, EngineRole.PRIMARY);
+                a.engine.execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                awaitUploaded(a, store, "x", 0);
+            }
+            first = readIndex(store);
+            Assert.assertTrue(first.isReleased());
+            try (Node a = newNode("a", primaryConfig(), store)) {
+                a.service.start();
+                awaitRole(a, EngineRole.PRIMARY);
+                a.engine.execute("CREATE TABLE y (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                a.engine.execute("INSERT INTO y VALUES ('2024-01-01', 1)");
+                a.engine.execute("CREATE TABLE z (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                a.engine.execute("INSERT INTO z VALUES ('2024-01-01', 1)");
+                awaitUploaded(a, store, "y", 1);
+                awaitUploaded(a, store, "z", 1);
+            }
+            final ReplicationIndex second = readIndex(store);
+            Assert.assertTrue(second.isReleased());
+            Assert.assertEquals(3, second.getTables().size());
+
+            // The node decides to take the store over when the index names one table. Before it reads the index
+            // its takeover is based on, that index names two more.
+            putIndex(store, first);
+            final AtomicBoolean isTakingOver = new AtomicBoolean();
+            final CountDownLatch replaying = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            store.setFaultHook((op, key) -> {
+                if (op.equals("get") && key.endsWith("/create") && COORDINATOR_THREAD.equals(Thread.currentThread().getName())
+                        && isTakingOver.compareAndSet(true, false)) {
+                    replaying.countDown();
+                    holdRequestThroughInterrupts(release);
+                }
+            });
+            try (Node b = newNode("b", primaryConfig(), store)) {
+                allowPromotion(b);
+                b.service.setTakeoverHookForTesting(() -> {
+                    putIndex(store, second);
+                    isTakingOver.set(true);
+                });
+                b.service.start();
+                final Thread closer;
+                try {
+                    // the node is stopped while it replays the first of the two
+                    Assert.assertTrue(replaying.await(30, TimeUnit.SECONDS));
+                    closer = closeInBackground(b.service);
+                } finally {
+                    release.countDown();
+                }
+                closer.join(TimeUnit.SECONDS.toMillis(30));
+                Assert.assertFalse(closer.isAlive());
+                final boolean hasY = b.engine.getTableTokenIfExists("y") != null;
+                final boolean hasZ = b.engine.getTableTokenIfExists("z") != null;
+                Assert.assertTrue("y: " + hasY + ", z: " + hasZ, hasY ^ hasZ);
+                // it lacks a table of the store, so it leaves the store to its owner and keeps the marker
+                Assert.assertEquals(EngineRole.PRIMARY_CATCHUP, b.engine.getRole());
+                Assert.assertTrue(Files.exists(b.marker()));
+            }
+            assertSameIndex(second, readIndex(store));
         });
     }
 
@@ -1651,6 +1856,54 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testTableCreatedOnTwoNodesIsNotTakenForTheStoresTable() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final String dirName;
+            // structure changes wait for the window too, and the window is ten minutes: the table stays local
+            final ReplicationConfigurationImpl config = primaryConfig()
+                    .setKeepaliveInterval(1_000)
+                    .setThrottleWindowDuration(600_000)
+                    .setThrottleNonData(true);
+            try (Node a = newNode("a", config, store)) {
+                a.service.start();
+                awaitRole(a, EngineRole.PRIMARY);
+                a.engine.execute("CREATE TABLE trades (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                a.engine.execute("INSERT INTO trades VALUES ('2024-01-01', 1)");
+                dirName = a.engine.verifyTableName("trades").getDirName();
+                a.service.crashForTesting();
+            }
+            Assert.assertEquals(0, readIndex(store).getTables().size());
+            // The next primary creates a table of the same name. It has not seen the other one, so its table
+            // gets the same id and the same directory name, and as many transactions.
+            try (Node b = newNode("b", primaryConfig().setKeepaliveInterval(1_000), store)) {
+                allowPromotion(b);
+                b.service.start();
+                awaitRole(b, EngineRole.PRIMARY);
+                b.engine.execute("CREATE TABLE trades (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                b.engine.execute("INSERT INTO trades VALUES ('2024-01-01', 2)");
+                awaitUploaded(b, store, "trades", 1);
+                Assert.assertEquals(dirName, b.engine.verifyTableName("trades").getDirName());
+            }
+            final ReplicationIndex released = readIndex(store);
+            Assert.assertTrue(released.isReleased());
+            // The first node is asked to take the store back. Its table is not the store's, and to go on with
+            // it would end the history of the one the replicas hold.
+            try (Node a = newNode("a", primaryConfig(), store)) {
+                allowPromotion(a);
+                a.service.start();
+                awaitRole(a, EngineRole.FENCED);
+                TestUtils.assertContains(a.engine.getFenceReason(), "this node's copy of a table is not the one the object store holds [table=trades, dirName="
+                        + dirName + ", isWal=true, storeLastTxn=1]; bootstrap this node from a checkpoint copy");
+                Assert.assertTrue(Files.exists(a.marker()));
+                assertWriteRefused(a.engine, "INSERT INTO trades VALUES ('2024-01-02', 3)");
+            }
+            assertSameIndex(released, readIndex(store));
+            Assert.assertFalse(entry(readIndex(store), "trades").isDropped());
+        });
+    }
+
+    @Test
     public void testTableCreatedWhileTheNodeDrainsKeepsTheLeaseHeld() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final MemoryObjectStore store = new MemoryObjectStore();
@@ -1792,6 +2045,18 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 Assert.assertEquals(IndexTable.key(token.getTableId(), 0), late.getKey());
                 Assert.assertTrue(store.contains(StoreKeys.create(late.getKey())));
             }
+            // The next start reads the header. An entry that names no create timestamp says nothing about another
+            // history: the table goes on with the entry it has.
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                node.engine.execute("INSERT INTO late VALUES ('2024-01-02', 2)");
+                awaitUploaded(node, store, "late", 2);
+                final ReplicationIndex index = readIndex(store);
+                Assert.assertEquals(1, index.getTables().size());
+                Assert.assertFalse(index.getTables().getQuick(0).isDropped());
+                Assert.assertEquals(0, index.getTables().getQuick(0).getCreateTimestamp());
+            }
         });
     }
 
@@ -1893,6 +2158,11 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
         Files.createFile(node.marker());
     }
 
+    // nobody replaced the index
+    private static void assertSameIndex(ReplicationIndex expected, ReplicationIndex actual) {
+        Assert.assertEquals(new String(expected.encode(), StandardCharsets.UTF_8), new String(actual.encode(), StandardCharsets.UTF_8));
+    }
+
     private static void assertWriteRefused(ReplicatedCairoEngine engine, String sql) throws Exception {
         try {
             engine.execute(sql);
@@ -1952,6 +2222,21 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
             throw new AssertionError("interrupted while waiting for close() to begin", e);
         }
         return closer;
+    }
+
+    // changes the type of a table of a stopped node while replication is off: the next load of the database,
+    // which this runs too, converts it
+    private static void convertTable(String node, String table, String type) throws Exception {
+        final String dir = nodeDir(node);
+        final DefaultTestCairoConfiguration configuration = new DefaultTestCairoConfiguration(dir + File.separator + "db", dir);
+        try (CairoEngine engine = new CairoEngine(configuration)) {
+            engine.load();
+            engine.execute("ALTER TABLE " + table + " SET TYPE " + type);
+        }
+        try (CairoEngine engine = new CairoEngine(configuration)) {
+            engine.load();
+            Assert.assertEquals(type.equals("WAL"), engine.verifyTableName(table).isWal());
+        }
     }
 
     private static void copyTree(String from, String to) throws IOException {
@@ -2025,6 +2310,17 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    // the entry of the table of that name that is not dropped, or null
+    private static IndexTable liveEntry(ReplicationIndex index, String tableName) {
+        for (int i = 0, n = index.getTables().size(); i < n; i++) {
+            final IndexTable t = index.getTables().getQuick(i);
+            if (t.getTableName().equals(tableName) && !t.isDropped()) {
+                return t;
+            }
+        }
+        return null;
     }
 
     private static Node newNode(String name, ReplicationConfigurationImpl config, ObjectStore store) {

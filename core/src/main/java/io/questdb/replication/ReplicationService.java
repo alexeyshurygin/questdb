@@ -29,8 +29,11 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DataID;
+import io.questdb.cairo.DatabaseCheckpointAgent;
+import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
@@ -92,8 +95,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * is behind it, become its primary. The node removes it once it is the primary.
      */
     public static final String MIGRATE_PRIMARY_FILE = "_migrate_primary";
-    // how long the promotion flush waits before it asks again for a writer that is busy
-    private static final long PROMOTION_FLUSH_LOCK_RETRY_MILLIS = 10;
+    // how long the promotion flush waits before it asks again for a writer that is busy: the first wait and the longest
+    private static final long PROMOTION_FLUSH_LOCK_RETRY_MAX_MILLIS = 200;
+    private static final long PROMOTION_FLUSH_LOCK_RETRY_MILLIS = 5;
     private static final long UPLOAD_BATCH = 10_000;
     private static final int WHOLE_WAL = -1;
     private final ConcurrentLinkedQueue<ReplicationWorker> allWorkers = new ConcurrentLinkedQueue<>();
@@ -156,6 +160,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     private boolean isDeleteListStored;
     // guarded by indexLock
     private boolean isIndexClientClosed;
+    // this node's takeover landed in the store and no other node replaced the index since; set by the
+    // coordinator, cleared under indexLock
+    private volatile boolean isLeaseHeld;
     // set when the lease is released, the coordinator ends, or close() gives up waiting for it
     private volatile boolean isLeaseKeeperStopped;
     // this run removed the marker, on its way to a takeover that has not succeeded yet
@@ -163,6 +170,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     // an operator allowed this node to take over a store it does not own or is behind; read at start
     private volatile boolean isMigrationAllowed;
     private volatile boolean isNonDataPending;
+    // the coordinator is flushing the tables before it opens writes, and sends no store request meanwhile
+    private volatile boolean isPromotionFlushRunning;
     private volatile boolean isRestoredAtBoot;
     private volatile boolean isRunning;
     // the last use was given back and what the uses share is freed; guarded by useLock
@@ -746,18 +755,27 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         return idx;
     }
 
-    private boolean catchUp(ReplicationIndex idx) {
+    /**
+     * Replays what the index names and this node lacks. The caller passed the index to
+     * {@link #checkStore} first.
+     */
+    private CatchUpResult catchUp(@Nullable ReplicationIndex idx) {
         if (idx == null) {
-            return true;
+            return CatchUpResult.COMPLETE;
         }
         final ObjList<IndexTable> tables = idx.getTables();
-        boolean isClean = true;
-        for (int i = 0, n = tables.size(); i < n && isRunning; i++) {
+        boolean isComplete = true;
+        boolean isPossible = true;
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            if (!isRunning) {
+                return CatchUpResult.INCOMPLETE;
+            }
             final IndexTable t = tables.getQuick(i);
             final TableToken token = engine.getTableTokenByDirName(t.getDirName());
             if (token != null && !isSameHistory(t, token)) {
-                // converted to a non-WAL table, or to one and back, while replication was off: nothing of
-                // the store applies to the table any more, and prepareUploaders() ends the entry
+                // Nothing of the entry applies to the local table. checkStore() let it pass: the entry ended
+                // earlier, or this node, the store's owner, converted the table while replication was off and
+                // prepareUploaders() ends the entry.
                 continue;
             }
             final TableReplayer r = replayers.computeIfAbsent(t.getKey(), TableReplayer::new);
@@ -774,7 +792,7 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                     r.checkCommonPrefix(engine, t, worker(), local);
                 } catch (ReplicationException e) {
                     LOG.critical().$("dropped table diverged from the object store [dirName=").$safe(t.getDirName()).$(", error=").$safe(e.getMessage()).I$();
-                    isClean = false;
+                    isPossible = false;
                 }
                 continue;
             }
@@ -786,7 +804,7 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                         r.checkCommonPrefix(engine, t, worker(), local);
                     } catch (ReplicationException e) {
                         LOG.critical().$("table diverged from the object store [table=").$(token).$(", error=").$safe(e.getMessage()).I$();
-                        isClean = false;
+                        isPossible = false;
                     }
                     continue;
                 }
@@ -796,10 +814,49 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 applied = r.replay(engine, t, worker(), null, CATCHUP_BATCH);
             } while (applied > 0 && isRunning);
             if (r.isStale()) {
-                isClean = false;
+                isPossible = false;
+            } else if (!isReplayed(t, r)) {
+                // The replayer gives up on an object missing from the store only after several rounds, and
+                // reports each round before as nothing applied: that is not the same as caught up.
+                LOG.info().$("table is still behind the object store [table=").$safe(t.getTableName())
+                        .$(", dirName=").$safe(t.getDirName()).$(", storeLastTxn=").$(t.getLastTxn()).I$();
+                isComplete = false;
             }
         }
-        return isClean;
+        if (!isPossible) {
+            return CatchUpResult.IMPOSSIBLE;
+        }
+        return isComplete ? CatchUpResult.COMPLETE : CatchUpResult.INCOMPLETE;
+    }
+
+    /**
+     * Catches up with the index and says whether the takeover may go on. Fences the node when a table
+     * cannot follow the store, and pauses when one is still behind it: the caller then starts over with
+     * a fresh index.
+     */
+    private boolean isCaughtUp(@Nullable ReplicationIndex idx) {
+        switch (catchUp(idx)) {
+            case COMPLETE -> {
+                return true;
+            }
+            case INCOMPLETE -> {
+                if (isRunning) {
+                    status = "primary catching up: tables are still behind the object store; see the log";
+                    sleepQuietly(config.getRetryInterval());
+                }
+            }
+            case IMPOSSIBLE -> fence("tables could not catch up with the object store; see the log");
+        }
+        return false;
+    }
+
+    // whether this node holds everything the entry names, after a replay
+    private boolean isReplayed(IndexTable t, TableReplayer r) {
+        if (r.isDone()) {
+            return true;
+        }
+        final TableToken token = engine.getTableTokenByDirName(t.getDirName());
+        return token != null && engine.getTableSequencerAPI().lastTxn(token) >= t.getLastTxn();
     }
 
     /**
@@ -832,9 +889,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     private boolean renewLeaseOnly(long dueNanos) {
         indexLock.lock();
         try {
-            if (!isIndexWritable() || isLeaseKeeperStopped || isCrashed || !engine.isPrimaryRole() || lastCommittedIndex == null
+            if (!isIndexWritable() || isLeaseKeeperStopped || isCrashed || !isLeaseHeld || lastCommittedIndex == null
                     || nanoTime() - lastIndexWriteNanos < dueNanos) {
-                // released, stopped, fenced, or the coordinator wrote the index meanwhile
+                // released, stopped, fenced, lost, or the coordinator wrote the index meanwhile
                 return false;
             }
             final byte[] text = lastCommittedIndex.encode();
@@ -874,15 +931,12 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * failed flush stops the engine: the node must not acknowledge writes on top of files it cannot
      * make durable.
      * <p>
-     * The flush reads each table's _txn and walks the partition directories it names, while the WAL
-     * apply job is at work: a node that restarts with WAL left to apply writes its tables as it catches
-     * up. A _txn read in mid-commit, or a partition directory the writer has replaced since, would fail
-     * the flush and fence a healthy node. The flush therefore locks the writer of every table first,
-     * waiting for each one that is busy, and gives them back when it is done. It locks them under the
-     * WAL apply's own reason: the job then takes the table for one that another apply is serving and
-     * leaves it alone, and the notification sent after the unlock is the one that other apply would send.
+     * The WAL apply job is at work meanwhile: a node that restarts with WAL left to apply writes its
+     * tables as it catches up. One filesystem-wide sync, where the platform has it, needs no writer kept
+     * out; what remains is done table by table, see {@link #flushTableForPromotion}. The lease keeper
+     * renews the lease all the while.
      *
-     * @return false when the service stopped before the tables were flushed
+     * @return false when the service stopped, or another node took the lease, before the tables were flushed
      */
     private boolean flushForPromotion() {
         if (engine.getResolvedCommitMode() != CommitMode.ADAPTIVE) {
@@ -900,38 +954,97 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         }
         final long start = nanoTime();
         final int tableCount = tables.size();
-        int lockedCount = 0;
+        isPromotionFlushRunning = true;
         try {
-            while (lockedCount < tableCount && isRunning) {
-                final TableToken token = tables.getQuick(lockedCount);
-                if (engine.lockTableWriter(token, TableUtils.WAL_2_TABLE_WRITE_REASON) == null) {
-                    lockedCount++;
-                } else {
-                    status = "primary catching up: waiting for the writer of table " + token.getTableName() + " to flush the table";
-                    sleepQuietly(PROMOTION_FLUSH_LOCK_RETRY_MILLIS);
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            if (tableCount > 0 && ff.isSyncfsFileSystemWide()) {
+                // everything a replica run left unflushed was written before this point
+                try (Path dbRoot = new Path()) {
+                    DatabaseCheckpointAgent.syncRestoredState(ff, dbRoot.of(engine.getConfiguration().getDbRoot()), true);
                 }
             }
-            if (lockedCount < tableCount) {
-                return false;
+            for (int i = 0; i < tableCount; i++) {
+                if (!flushTableForPromotion(tables.getQuick(i))) {
+                    return false;
+                }
             }
-            try {
-                io.questdb.cairo.DurableEpochManifest.fsyncTables(engine, tables);
-            } catch (Throwable th) {
-                LOG.critical().$("could not flush the tables as this node becomes the primary [error=").$(th).I$();
-                engine.handleDataSyncFailure(th);
-                throw th;
-            }
+        } catch (Throwable th) {
+            LOG.critical().$("could not flush the tables as this node becomes the primary [error=").$(th).I$();
+            engine.handleDataSyncFailure(th);
+            throw th;
         } finally {
-            for (int i = 0; i < lockedCount; i++) {
-                final TableToken token = tables.getQuick(i);
-                engine.unlockTableWriter(token);
-                engine.notifyWalTxnCommitted(token);
-            }
+            store.touch();
+            isPromotionFlushRunning = false;
         }
         promotionFlushedTableCount = tableCount;
         LOG.info().$("flushed the tables as this node becomes the primary [tables=").$(tableCount)
                 .$(", ms=").$(TimeUnit.NANOSECONDS.toMillis(nanoTime() - start)).I$();
         return true;
+    }
+
+    /**
+     * Flushes one table while its writer is locked. The flush reads the table's _txn and walks the
+     * partition directories it names: a _txn read in mid-commit, or a partition directory the writer has
+     * replaced since, would fail the flush and fence a healthy node.
+     * <p>
+     * A WAL apply job with a backlog gives the writer back and takes it again at once, so the job is kept
+     * from taking this table's writer until the flush had it: the wait lasts as long as the apply in
+     * progress, not as long as the backlog. The lock carries the WAL apply's own reason: the job then
+     * takes the table for one that another apply is serving and leaves it alone, and the notification sent
+     * at the end is the one that other apply would send.
+     *
+     * @return false when the service stopped, or another node took the lease, before the table was flushed
+     */
+    private boolean flushTableForPromotion(TableToken token) {
+        final CairoConfiguration configuration = engine.getConfiguration();
+        boolean isLocked = false;
+        engine.setWalApplyPausedTable(token);
+        try {
+            long pauseMillis = PROMOTION_FLUSH_LOCK_RETRY_MILLIS;
+            while (isRunning && isLeaseHeld) {
+                if (engine.lockTableWriter(token, TableUtils.WAL_2_TABLE_WRITE_REASON) == null) {
+                    isLocked = true;
+                    break;
+                }
+                if (pauseMillis == PROMOTION_FLUSH_LOCK_RETRY_MILLIS) {
+                    LOG.info().$("waiting for the writer of a table to flush the table before this node becomes the primary [table=").$(token).I$();
+                }
+                status = "primary catching up: waiting for the writer of table " + token.getTableName() + " to flush the table";
+                sleepQuietly(pauseMillis);
+                pauseMillis = Math.min(2 * pauseMillis, PROMOTION_FLUSH_LOCK_RETRY_MAX_MILLIS);
+            }
+            if (!isLocked) {
+                return false;
+            }
+            try (TableMetadata metadata = engine.getTableMetadata(token)) {
+                DurableEpochManifest.fsyncTableFiles(configuration, token, metadata.getTimestampType(), metadata.getPartitionBy());
+            }
+            return true;
+        } finally {
+            engine.setWalApplyPausedTable(null);
+            if (isLocked) {
+                engine.unlockTableWriter(token);
+            }
+            engine.notifyWalTxnCommitted(token);
+        }
+    }
+
+    /**
+     * Makes this node the writable primary, unless another node took the lease since the takeover. A
+     * renewal that finds the lease lost holds the same lock: it fences a primary, and sends a node that is
+     * not one yet back to catching up.
+     */
+    private boolean openWrites() {
+        indexLock.lock();
+        try {
+            if (!isLeaseHeld) {
+                return false;
+            }
+            engine.setRole(ReplicatedCairoEngine.EngineRole.PRIMARY, null);
+            return true;
+        } finally {
+            indexLock.unlock();
+        }
     }
 
     // the caller holds indexLock; isCommit is false for a renewal that carries no upload
@@ -1016,22 +1129,27 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * So a reachable store never makes a healthy primary read-only. The store accepts its write, like
      * any index write, only if no other node wrote the index.
      * <p>
-     * It runs until the lease is released or the coordinator ends, the shutdown drain included: that
-     * is the longest round of all, and a node waiting for the lease must not take it mid-drain.
+     * It runs from the takeover, before the node flushes its tables and opens writes, until the lease is
+     * released, the node fences itself or the coordinator ends. The shutdown drain is included: that is the
+     * longest round of all, and a node waiting for the lease must not take it mid-drain.
      * <p>
      * It renews only while replication is alive: the coordinator passes through its loop, requests
      * return, listings deliver keys, or an upload is within the time its size allows. When none of
      * that happens for the stall limit, the coordinator is stuck, nothing is being replicated, and the
-     * lease is left to lapse: the node turns read-only and another node can take the store over.
+     * lease is left to lapse: the node turns read-only and another node can take the store over. The
+     * flush that precedes the opening of writes is no stall, however long it takes.
      */
     private void leaseKeeperMain() {
         final long dueNanos = TimeUnit.MILLISECONDS.toNanos(config.getKeepaliveInterval());
         final long pauseMillis = Math.max(1, config.getKeepaliveInterval() / 4);
         boolean isStalled = false;
         try {
-            while (!isLeaseKeeperStopped && !isCrashed && engine.isPrimaryRole()) {
-                final long idleNanos = store.getIdleNanos();
-                if (idleNanos >= TimeUnit.MILLISECONDS.toNanos(stallLimitMillis)) {
+            while (!isLeaseKeeperStopped && !isCrashed && engine.getRole() != ReplicatedCairoEngine.EngineRole.FENCED) {
+                final long idleNanos = isPromotionFlushRunning ? 0 : store.getIdleNanos();
+                if (!isLeaseHeld) {
+                    // another node took the lease before this one opened writes; the coordinator waits for it again
+                    isStalled = false;
+                } else if (idleNanos >= TimeUnit.MILLISECONDS.toNanos(stallLimitMillis)) {
                     if (!isStalled) {
                         isStalled = true;
                         LOG.critical().$("the replication coordinator made no progress, its lease is left to lapse [idleMs=")
@@ -1060,6 +1178,10 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     }
 
     private void startLeaseKeeper() {
+        if (leaseKeeperThread != null) {
+            // an earlier takeover of this run started it
+            return;
+        }
         // the coordinator holds a use, so there is one to take
         if (!acquireUse()) {
             return;
@@ -1077,12 +1199,14 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     private void fence(String reason) {
         LOG.critical().$("replication fenced this node [reason=").$(reason).I$();
         status = "fenced: " + reason;
+        isLeaseHeld = false;
         engine.setRole(ReplicatedCairoEngine.EngineRole.FENCED, reason);
         isRunning = false;
     }
 
     // another node committed an index after the one this node last saw
     private void onLeaseLost(String reason) {
+        isLeaseHeld = false;
         if (engine.isPrimaryRole()) {
             fence(reason);
         } else {
@@ -1236,6 +1360,12 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 if (durable >= pending) {
                     return durable;
                 }
+                if (tracker.isDurableFrontierFenced()) {
+                    // A flush of this log failed. In production that stopped the process; where the engine
+                    // outlives it, another flush can succeed without having written what the failed one lost,
+                    // so nothing more of the table goes up.
+                    return pending;
+                }
                 // The frontier says nothing about the records after the uploaded ones: no writer flushed
                 // the log since the start, or the uploads ran ahead of it. Those records may be in the
                 // page cache only, so the log is flushed here, from the first of them on, before any goes
@@ -1256,14 +1386,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         return last;
     }
 
-    /**
-     * Whether the local table is the WAL table whose history the index entry holds. It is not after a
-     * conversion to non-WAL, which removes the sequencer, nor after one back to WAL, which creates a
-     * new one that numbers its transactions from 1 again. A node converts a table only at a start with
-     * replication off: with replication on it refuses the conversion.
-     */
+    // see TableReplayer.isSameHistory()
     private boolean isSameHistory(IndexTable t, TableToken token) {
-        return token.isWal() && t.getTableId() == token.getTableId() && t.getCreateTimestamp() == readCreateTimestamp(token);
+        return TableReplayer.isSameHistory(engine, worker(), t, token);
     }
 
     private long localLastTxn(TableUploader u) {
@@ -1306,6 +1431,7 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         return null;
     }
 
+    // sets up an uploader for each replicated table, and ends the entries that checkTableHistories() let pass
     private void prepareUploaders(@Nullable ReplicationIndex idx) {
         final HashMap<String, IndexTable> stored = new HashMap<>();
         // a directory can be listed twice: a history that ended, see isSameHistory(), and its successor
@@ -1619,9 +1745,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 // that is down can take minutes to time out, and the status names the cause all that time.
                 status = "primary catching up";
                 checkStore(idx);
-                if (!catchUp(idx)) {
-                    fence("tables could not catch up with the object store; see the log");
-                    return;
+                if (!isCaughtUp(idx)) {
+                    continue;
                 }
                 if (!acquireLease()) {
                     return;
@@ -1641,9 +1766,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 // this may be another index than the one checked above: the store had none then, or the
                 // one it had changed hands
                 checkStore(idx);
-                if (!catchUp(idx)) {
-                    fence("tables could not catch up with the object store; see the log");
-                    return;
+                if (!isCaughtUp(idx)) {
+                    continue;
                 }
                 epoch = (idx != null ? idx.getEpoch() : 0) + 1;
                 sequence = idx != null ? idx.getSequence() : 0;
@@ -1660,8 +1784,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 if (!removeMigrationMarker(idx)) {
                     return;
                 }
-                if (commitIndex(false)) {
-                    break;
+                if (!commitIndex(false)) {
+                    continue;
                 }
             } catch (ObjectStoreException e) {
                 // the store is unreachable or refuses the node: nothing is decided, so the node stays
@@ -1669,21 +1793,21 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 status = "primary catching up, object store error: " + e.getMessage();
                 LOG.error().$("replication cannot reach the object store while starting, will retry [error=").$safe(e.getMessage()).I$();
                 sleepQuietly(config.getRetryInterval());
+                continue;
             }
-            if (!isRunning) {
-                return;
+            // The store is this node's. The flush can take long, so the lease keeper starts before it. A
+            // node that lost the lease all the same is not writable yet: it starts over.
+            isLeaseHeld = true;
+            store.touch();
+            startLeaseKeeper();
+            if (flushForPromotion() && openWrites()) {
+                break;
             }
         }
-        if (!flushForPromotion()) {
-            return;
-        }
-        engine.setRole(ReplicatedCairoEngine.EngineRole.PRIMARY, null);
         status = "primary, epoch " + epoch;
         LOG.advisory().$("replication primary is writable [epoch=").$(epoch).$(", instance=").$(instanceId)
                 .$(", store=").$(store.getDescription()).I$();
         isMigrationAllowed = false;
-        store.touch();
-        startLeaseKeeper();
         long firstDirtyNanos = 0;
         boolean wasLeaseLapsed = false;
         while (isRunning) {
@@ -1821,6 +1945,37 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 throw ReplicationException.divergence("this primary has no database id");
             }
             adoptDataId(idx);
+            checkTableHistories(idx);
+        }
+    }
+
+    /**
+     * Refuses the takeover when this node's copy of a table is not the one whose history the store holds:
+     * a non-WAL table the store holds as a WAL table, or a WAL table of another creation, see
+     * {@link TableReplayer#isSameHistory}. Such a copy is older than the store's table, or it is another
+     * table that got the same directory name on another node. Taking over with it would end the store's
+     * history of the table, and the WAL cleaner would delete it.
+     * <p>
+     * The exception is the store's own primary that lacks nothing the store holds: it converted the table
+     * itself, while replication was off, and its copy is the newer one.
+     */
+    private void checkTableHistories(ReplicationIndex idx) {
+        if (instanceId.equals(idx.getOwnerInstanceId()) && firstTableBehind(idx) == null) {
+            return;
+        }
+        final ObjList<IndexTable> tables = idx.getTables();
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            final IndexTable t = tables.getQuick(i);
+            if (t.isDropped()) {
+                // a history that ended: the local table may be its successor
+                continue;
+            }
+            final TableToken token = engine.getTableTokenByDirName(t.getDirName());
+            if (token != null && !isSameHistory(t, token)) {
+                throw ReplicationException.divergence("this node's copy of a table is not the one the object store holds [table="
+                        + t.getTableName() + ", dirName=" + t.getDirName() + ", isWal=" + token.isWal()
+                        + ", storeLastTxn=" + t.getLastTxn() + "]; bootstrap this node from a checkpoint copy");
+            }
         }
     }
 
@@ -1895,8 +2050,13 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 if (!t.isDropped() && droppedToken(t.getDirName()) == null) {
                     return t.getTableName();
                 }
-            } else if (isSameHistory(t, token) && (t.isDropped() || engine.getTableSequencerAPI().lastTxn(token) < t.getLastTxn())) {
-                // a table that left replication here, see isSameHistory(), has nothing to be behind in
+            } else if (isSameHistory(t, token)) {
+                if (t.isDropped() || engine.getTableSequencerAPI().lastTxn(token) < t.getLastTxn()) {
+                    return t.getTableName();
+                }
+            } else if (!t.isDropped() && token.isWal() && readCreateTimestamp(token) < t.getCreateTimestamp()) {
+                // The local table was created before the store's: a disk rolled back past a conversion. One
+                // created after it, or a non-WAL table, left the store's history behind here.
                 return t.getTableName();
             }
         }
@@ -2305,5 +2465,22 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         } finally {
             lock.unlock();
         }
+    }
+
+    // what replaying an index came to
+    private enum CatchUpResult {
+        /**
+         * This node holds everything the index names.
+         */
+        COMPLETE,
+        /**
+         * A table cannot follow the store: its history differs, or the store lacks what it needs.
+         */
+        IMPOSSIBLE,
+        /**
+         * A table is still behind the index, or the service is stopping. Worth another attempt with a
+         * fresh index.
+         */
+        INCOMPLETE
     }
 }

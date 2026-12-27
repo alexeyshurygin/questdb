@@ -738,6 +738,74 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testReplayRefusesAHistoryThatIsNotTheLocalTables() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String a = newDir("history-a");
+            final String b = newDir("history-b");
+            final String c = newDir("history-c");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final IndexTable entry;
+            final IndexTable restarted;
+            try (ReplicatedCairoEngine primary = newEngine(a, ReplicationRole.PRIMARY);
+                 ReplicatedCairoEngine replica = newEngine(b, ReplicationRole.REPLICA);
+                 ReplicationWorker pw = worker(store, primary, a);
+                 ReplicationWorker rw = worker(store, replica, b)) {
+                entry = uploadSample(primary, pw);
+                Assert.assertEquals(3, new TableReplayer(entry.getKey()).replay(replica, entry, rw, null, 100));
+                TestUtils.drainWalQueue(replica);
+                Assert.assertEquals(SAMPLE_ROWS, rows(replica, "t", "ts"));
+                final TableToken token = replica.verifyTableName("t");
+
+                // The same directory in a history that began later, as after a conversion to non-WAL and back.
+                // The store holds it from transaction 4 on, the one that comes next here.
+                restarted = new IndexTable().of(entry.getTableId(), entry.getCreateTimestamp() + 1, entry.getDirName(), "t", IndexTable.KIND_TABLE, 2);
+                restarted.setFirstTxn(4);
+                restarted.setLastTxn(5);
+                final long gets = store.getGetCount();
+                final TableReplayer r = new TableReplayer(restarted.getKey());
+                Assert.assertEquals(0, r.replay(replica, restarted, rw, null, 100));
+                Assert.assertTrue(r.isStale());
+                TestUtils.assertContains(r.getStaleReason(), "this node's copy of the table is not the one the object store holds [table=t, dirName="
+                        + token.getDirName() + ", isWal=true]; bootstrap this node from a checkpoint copy");
+                Assert.assertEquals(gets, store.getGetCount());
+                Assert.assertEquals(3, replica.getTableSequencerAPI().lastTxn(token));
+
+                // a history that ended concerns the local table no more: there is nothing to do, and nothing is wrong
+                final IndexTable ended = copy(restarted);
+                ended.setDropped(1);
+                final TableReplayer done = new TableReplayer(ended.getKey());
+                Assert.assertEquals(0, done.replay(replica, ended, rw, null, 100));
+                Assert.assertTrue(done.isDone());
+                Assert.assertFalse(done.isStale());
+                Assert.assertEquals(gets, store.getGetCount());
+                Assert.assertNotNull(replica.getTableTokenIfExists("t"));
+            }
+            // a copy from before the table's conversion to WAL
+            try (CairoEngine engine = new CairoEngine(new NodeConfiguration(c))) {
+                engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG, s STRING) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                engine.execute("INSERT INTO t VALUES ('2024-01-01', 1, 'a')");
+            }
+            try (ReplicatedCairoEngine replica = newEngine(c, ReplicationRole.REPLICA);
+                 ReplicationWorker rw = worker(store, replica, c)) {
+                final TableToken token = replica.verifyTableName("t");
+                Assert.assertFalse(token.isWal());
+                final IndexTable converted = new IndexTable().of(token.getTableId(), entry.getCreateTimestamp(), token.getDirName(), "t", IndexTable.KIND_TABLE, 2);
+                converted.setFirstTxn(1);
+                converted.setLastTxn(1);
+                final TableReplayer r = new TableReplayer(converted.getKey());
+                Assert.assertEquals(0, r.replay(replica, converted, rw, null, 100));
+                Assert.assertTrue(r.isStale());
+                TestUtils.assertContains(r.getStaleReason(), "this node's copy of the table is not the one the object store holds [table=t, dirName="
+                        + token.getDirName() + ", isWal=false]; bootstrap this node from a checkpoint copy");
+                Assert.assertEquals("""
+                        ts\tv\ts
+                        2024-01-01T00:00:00.000000Z\t1\ta
+                        """, rows(replica, "t", "ts"));
+            }
+        });
+    }
+
+    @Test
     public void testReplayRefusesDeltasThatDoNotMatchTheirRecord() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String a = newDir("delta-a");

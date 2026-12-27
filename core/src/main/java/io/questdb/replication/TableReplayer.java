@@ -80,6 +80,29 @@ public class TableReplayer {
         this.tableKey = tableKey;
     }
 
+    /**
+     * Whether the local table is the WAL table whose history the index entry holds. It is not after a
+     * conversion to non-WAL, which removes the sequencer, nor after one back to WAL, which creates a new one
+     * that numbers its transactions from 1 again. Nor is it when two nodes each created a table and both got
+     * the same directory name. The sequencer's create timestamp tells them apart: a replica's copy, built
+     * from the store or from a checkpoint, has the primary's. An entry whose timestamp is 0 belongs to a
+     * table whose log header could not be read as its upload began, and names no other history.
+     */
+    static boolean isSameHistory(ReplicatedCairoEngine engine, ReplicationWorker worker, IndexTable entry, TableToken token) {
+        if (!token.isWal() || entry.getTableId() != token.getTableId()) {
+            return false;
+        }
+        if (entry.getCreateTimestamp() == 0) {
+            return true;
+        }
+        final TxnLogReader reader = worker.getTxnLogReader();
+        try {
+            return entry.getCreateTimestamp() == reader.of(engine.getConfiguration().getDbRoot(), token.getDirName()).getCreateTimestamp();
+        } finally {
+            reader.closeFiles();
+        }
+    }
+
     private static long segmentKey(int walId, int segmentId) {
         return ((long) walId << 32) | (segmentId & 0xffffffffL);
     }
@@ -259,7 +282,20 @@ public class TableReplayer {
     ) {
         final TableSequencerAPI api = engine.getTableSequencerAPI();
         if (token == null) {
-            token = engine.getTableTokenByDirName(entry.getDirName());
+            final TableToken existing = engine.getTableTokenByDirName(entry.getDirName());
+            if (existing != null && !isSameHistory(engine, worker, entry, existing)) {
+                if (entry.isDropped()) {
+                    // a history that ended; the local table is not part of it
+                    isDone = true;
+                    return 0;
+                }
+                // Transaction numbers alone would not tell: the new history can continue right after the
+                // last transaction of the old one.
+                throw ReplicationException.divergence("this node's copy of the table is not the one the object store holds [table="
+                        + entry.getTableName() + ", dirName=" + entry.getDirName() + ", isWal=" + existing.isWal()
+                        + "]; bootstrap this node from a checkpoint copy");
+            }
+            token = existing;
             if (token == null) {
                 // a dropped table ends absent: a node without it has nothing to replay, and the directory
                 // of a drop this node applied itself may still wait for the purge job
