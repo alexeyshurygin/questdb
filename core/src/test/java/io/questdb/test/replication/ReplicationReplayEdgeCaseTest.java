@@ -589,8 +589,19 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
                 Assert.assertTrue(lv.isWal());
 
                 engine.setRole(EngineRole.REPLICA, null);
-                // a replicated table stays fenced, the node's own live view does not
+                // a replicated table stays fenced, the node's own live view does not: its refresh writes on every node
                 assertReadOnly(() -> engine.dropTableOrViewOrMatView(path.of(engine.getConfiguration().getDbRoot()), base));
+                assertReadOnly(() -> engine.getWalWriter(base).close());
+                engine.getWalWriter(lv).close();
+                // DDL is another matter: a read-only node drops no live view, as it drops no view. This test used
+                // to drop the live view here, when dropLiveView() was the one DDL entry point without the gate.
+                assertReadOnly(() -> engine.dropLiveView("lv", AllowAllSecurityContext.INSTANCE));
+                Assert.assertEquals(lv, engine.getTableTokenIfExists("lv"));
+                Assert.assertEquals(base, engine.getTableTokenIfExists("base"));
+
+                // a writable primary drops it, through the same table drop that stays fenced for the base table above
+                engine.setRole(EngineRole.PRIMARY, null);
+                Assert.assertFalse(engine.isReadOnlyMode());
                 engine.dropLiveView("lv", AllowAllSecurityContext.INSTANCE);
                 Assert.assertNull(engine.getTableTokenIfExists("lv"));
                 Assert.assertEquals(base, engine.getTableTokenIfExists("base"));
