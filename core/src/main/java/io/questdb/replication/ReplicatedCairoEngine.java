@@ -48,6 +48,9 @@ import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
 import io.questdb.griffin.engine.ops.CreateViewOperation;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
@@ -139,6 +142,23 @@ public class ReplicatedCairoEngine extends CairoEngine {
     }
 
     /**
+     * Refuses live views while read-only, as every other DDL. Live views do not replicate: one that the
+     * node created while it was a primary stays, and the node keeps refreshing it from the base table
+     * it replays.
+     */
+    @Override
+    public @NotNull CreateTableResult createLiveView(
+            CreateLiveViewOperation op,
+            TableToken baseTableToken,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (isReadOnlyMode()) {
+            throw CairoException.readOnlyAccess();
+        }
+        return super.createLiveView(op, baseTableToken, executionContext);
+    }
+
+    /**
      * Refuses materialized views while read-only: they do not replicate, and a read-only node creates
      * nothing a client asks for.
      */
@@ -200,6 +220,19 @@ public class ReplicatedCairoEngine extends CairoEngine {
             throw CairoException.readOnlyAccess();
         }
         return super.createView(securityContext, mem, blockFileWriter, path, ifNotExists, operation, metadata);
+    }
+
+    /**
+     * Refuses to drop a live view while read-only. {@link #dropTableOrViewOrMatView(Path, TableToken)}
+     * lets a live view's token through, because the refresh of a live view writes to it on every node,
+     * so the refusal has to be here.
+     */
+    @Override
+    public void dropLiveView(CharSequence name, SecurityContext securityContext) {
+        if (isReadOnlyMode()) {
+            throw CairoException.readOnlyAccess();
+        }
+        super.dropLiveView(name, securityContext);
     }
 
     /**

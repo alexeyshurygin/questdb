@@ -28,7 +28,9 @@ package io.questdb.test.replication;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CheckpointListener;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.griffin.engine.ops.OperationDispatcher;
@@ -50,6 +52,7 @@ import java.io.File;
  * Role-based write fencing of the replicated engine, driven through SQL and the engine API.
  */
 public class ReplicatedCairoEngineTest extends AbstractTest {
+    private static final String LIVE_VIEW_SELECT = "SELECT ts, s, v, sum(v) OVER w x FROM t WINDOW w AS (PARTITION BY s ORDER BY ts ANCHOR DAILY '00:00')";
 
     @Test
     public void testDataIdMintedOnlyByPrimary() throws Exception {
@@ -79,6 +82,63 @@ public class ReplicatedCairoEngineTest extends AbstractTest {
         } catch (IllegalArgumentException e) {
             Assert.assertEquals("replication is disabled", e.getMessage());
         }
+    }
+
+    @Test
+    public void testReadOnlyNodeRefusesLiveViewDdl() throws Exception {
+        final String createLv2 = "CREATE LIVE VIEW lv2 FLUSH EVERY 100ms START FROM BEGINNING AS " + LIVE_VIEW_SELECT;
+        TestUtils.assertMemoryLeak(() -> {
+            try (ReplicatedCairoEngine engine = newEngine(newDir("live-views"), ReplicationRole.PRIMARY)) {
+                engine.setRole(EngineRole.PRIMARY, null);
+                engine.renewLease(System.nanoTime() + java.util.concurrent.TimeUnit.HOURS.toNanos(1));
+                engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                // a writable primary creates and drops live views
+                engine.execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + LIVE_VIEW_SELECT);
+                engine.execute("CREATE LIVE VIEW gone FLUSH EVERY 100ms START FROM BEGINNING AS " + LIVE_VIEW_SELECT);
+                engine.execute("DROP LIVE VIEW gone");
+                Assert.assertNull(engine.getTableTokenIfExists("gone"));
+                final TableToken lv = engine.verifyTableName("lv");
+                Assert.assertTrue(lv.isLiveView());
+
+                for (EngineRole role : new EngineRole[]{EngineRole.REPLICA, EngineRole.FENCED, EngineRole.PRIMARY_CATCHUP}) {
+                    engine.setRole(role, "test");
+                    Assert.assertTrue(role.name(), engine.isReadOnlyMode());
+                    assertRefused(engine, createLv2);
+                    assertRefused(engine, "CREATE LIVE VIEW IF NOT EXISTS lv2 FLUSH EVERY 100ms START FROM BEGINNING AS " + LIVE_VIEW_SELECT);
+                    assertRefused(engine, "DROP LIVE VIEW lv");
+                    assertRefused(engine, "DROP LIVE VIEW IF EXISTS lv");
+                    assertRefused(() -> {
+                        engine.dropLiveView("lv", AllowAllSecurityContext.INSTANCE);
+                        return null;
+                    });
+                    // DROP ALL TABLES reports each object it could not drop, and drops none
+                    try {
+                        engine.execute("DROP ALL TABLES");
+                        Assert.fail(role.name());
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getMessage(), "'lv': [-1] " + CairoException.READ_ONLY_ACCESS_MESSAGE);
+                        TestUtils.assertContains(e.getMessage(), "'t': [-1] " + CairoException.READ_ONLY_ACCESS_MESSAGE);
+                    }
+                    // nothing changed, and the refused drop left no drop marker behind: the view loads again
+                    Assert.assertEquals(role.name(), lv, engine.getTableTokenIfExists("lv"));
+                    Assert.assertNull(role.name(), engine.getTableTokenIfExists("lv2"));
+                    Assert.assertNotNull(role.name(), engine.getTableTokenIfExists("t"));
+                    try (Path path = new Path()) {
+                        Assert.assertFalse(role.name(), TableUtils.isLiveViewDropSentinelFileExists(engine.getConfiguration(), path, lv.getDirName()));
+                    }
+                    // a statement that creates nothing is no write
+                    engine.execute("CREATE LIVE VIEW IF NOT EXISTS lv FLUSH EVERY 100ms START FROM BEGINNING AS " + LIVE_VIEW_SELECT);
+                }
+
+                // the gate follows the role: the node is a writable primary again
+                engine.setRole(EngineRole.PRIMARY, null);
+                Assert.assertFalse(engine.isReadOnlyMode());
+                engine.execute(createLv2);
+                Assert.assertTrue(engine.verifyTableName("lv2").isLiveView());
+                engine.execute("DROP LIVE VIEW lv");
+                Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            }
+        });
     }
 
     @Test

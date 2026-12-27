@@ -57,7 +57,28 @@ public class ReplicationClientAccessTest extends AbstractReplicationTest {
             "CREATE TABLE t2 (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL",
             "CREATE TABLE t3 AS (SELECT * FROM t)",
             "CREATE VIEW v AS SELECT ts FROM t",
-            "CREATE MATERIALIZED VIEW mv AS SELECT ts, max(v) m FROM t SAMPLE BY 1d"
+            "CREATE MATERIALIZED VIEW mv AS SELECT ts, max(v) m FROM t SAMPLE BY 1d",
+            "CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT ts, v, sum(v) OVER w x FROM t WINDOW w AS (PARTITION BY v ORDER BY ts ANCHOR DAILY '00:00')",
+            "DROP LIVE VIEW IF EXISTS lv",
+            "DROP VIEW IF EXISTS v",
+            "DROP MATERIALIZED VIEW IF EXISTS mv",
+            "DROP ALL TABLES",
+            // tables that do not replicate are no exception for a client
+            "CREATE TABLE nw (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+            "CREATE TABLE t4 (LIKE t)",
+            "INSERT INTO t SELECT * FROM t",
+            "ALTER TABLE t DROP PARTITION LIST '2024-01-01'",
+            "ALTER TABLE t DETACH PARTITION LIST '2024-01-01'",
+            "ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'",
+            "ALTER TABLE t SQUASH PARTITIONS",
+            "ALTER TABLE t SET TTL 1d",
+            "ALTER TABLE t SET PARAM maxUncommittedRows = 100",
+            "ALTER TABLE t DEDUP ENABLE UPSERT KEYS(ts)",
+            "ALTER TABLE t ALTER COLUMN v TYPE INT",
+            "ALTER TABLE t RENAME COLUMN v TO w",
+            "ALTER TABLE t DROP COLUMN v",
+            "ALTER TABLE t SET FORMAT PARQUET",
+            "ALTER TABLE t SET TYPE BYPASS WAL"
     };
 
     @Test
@@ -95,7 +116,10 @@ public class ReplicationClientAccessTest extends AbstractReplicationTest {
                         Assert.assertEquals(1, rs.getLong(1));
                     }
                     TestUtils.assertContains(exec(http, httpPort, "SELECT count() n FROM t"), "\"dataset\":[[1]]");
-                    for (String name : new String[]{"u", "t2", "t3", "v", "mv"}) {
+                    // the table kept its column, its partition and its type
+                    TestUtils.assertContains(exec(http, httpPort, "SELECT v FROM t WHERE ts = '2024-01-01'"), "\"dataset\":[[1]]");
+                    TestUtils.assertContains(exec(http, httpPort, "SELECT walEnabled FROM tables() WHERE table_name = 't'"), "\"dataset\":[[true]]");
+                    for (String name : new String[]{"u", "t2", "t3", "t4", "nw", "v", "mv", "lv"}) {
                         Assert.assertNull(name, replica.getEngine().getTableTokenIfExists(name));
                     }
                 }
