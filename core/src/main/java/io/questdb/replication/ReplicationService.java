@@ -1608,13 +1608,16 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     private void primaryMain() {
         // catch up, take the lease, open writes
         ReplicationIndex idx;
+        status = "primary catching up";
         while (true) {
             if (!isRunning) {
                 return;
             }
-            status = "primary catching up";
             try {
                 idx = indexClient.read();
+                // Only an answer of the store clears the error of the previous attempt. A read from a store
+                // that is down can take minutes to time out, and the status names the cause all that time.
+                status = "primary catching up";
                 checkStore(idx);
                 if (!catchUp(idx)) {
                     fence("tables could not catch up with the object store; see the log");

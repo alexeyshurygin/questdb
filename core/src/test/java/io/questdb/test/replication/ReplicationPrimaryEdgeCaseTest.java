@@ -1554,6 +1554,40 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testStoreErrorStaysInTheStatusWhileTheStoreIsRetried() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("status-of-a-retry");
+            final MemoryObjectStore memory = new MemoryObjectStore();
+            final AtomicReference<ReplicationService> service = new AtomicReference<>();
+            final AtomicReference<String> statusDuringRetry = new AtomicReference<>();
+            final AtomicInteger reads = new AtomicInteger();
+            final FaultyObjectStore store = new FaultyObjectStore(memory, new FaultyObjectStore.Hook() {
+                @Override
+                public void before(String op, String key) {
+                    if (!key.equals(IndexClient.INDEX_KEY) || !op.equals("get")) {
+                        return;
+                    }
+                    switch (reads.incrementAndGet()) {
+                        case 1 -> throw ObjectStoreException.fatal("injected access denied");
+                        // a store that is down can hold this read until it times out, and all that time the
+                        // node has to say what keeps it read-only
+                        case 2 -> statusDuringRetry.set(service.get().getStatus());
+                        default -> {
+                        }
+                    }
+                }
+            });
+            try (Node node = newNode(dir, config(dir, ReplicationRole.PRIMARY), store)) {
+                service.set(node.service);
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                Assert.assertEquals("primary catching up, object store error: injected access denied", statusDuringRetry.get());
+                TestUtils.assertEventually(() -> Assert.assertEquals("primary, epoch 1", node.service.getStatus()), WAIT_SECONDS);
+            }
+        });
+    }
+
+    @Test
     public void testStructuralChangesOfASuspendedTableAreUploaded() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String dir = newDir("suspended-alter");
