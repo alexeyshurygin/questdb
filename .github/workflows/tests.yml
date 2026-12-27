@@ -1,8 +1,11 @@
 name: Tests
 
-# Upstream runs its Java tests in Azure Pipelines (ci/test-pipeline.yml) on its own machines, which a
-# fork does not have. This workflow runs the same tests on GitHub's runners: the test groups and the
-# Maven options follow ci/test-pipeline.yml and ci/templates/steps.yml.
+# Upstream runs its Java tests in Azure Pipelines on its own machines, which a fork does not have:
+# pull requests through ci/test-pipeline.yml (the Linux legs of ci/templates/self-hosted-cover-jobs.yml),
+# master every two hours through ci/test-master-pipeline.yml, macOS and Windows through
+# ci/templates/hosted-jobs.yml. This workflow runs the same tests on GitHub's runners. The test groups
+# follow the six "SelfHosted" stages of ci/test-master-pipeline.yml, which run without coverage as this
+# workflow does; the Maven options follow ci/templates/steps.yml.
 
 # One run per push: the pull request event covers every push to a branch with an open pull request.
 on:
@@ -67,7 +70,8 @@ jobs:
           - name: cairo-b
             include: "**/cairo/o3/**,**/cairo/wal/**,**/cairo/mv/**,**/cairo/map/**,**/cairo/pool/**,**/cairo/view/**,**/cairo/vm/**,**/cairo/file/**,**/cairo/sql/**,**/cairo/crash/**"
             exclude: ""
-          # the cairo packages that none of upstream's five groups names
+          # the cairo packages that neither of upstream's two cairo stages names (lv, parquet and others);
+          # upstream runs them only in the legs of its other pipelines, which include **/cairo/**
           - name: cairo-c
             include: "**/cairo/**/*"
             exclude: "**/cairo/*,**/cairo/fuzz/**,**/cairo/o3/**,**/cairo/wal/**,**/cairo/mv/**,**/cairo/map/**,**/cairo/pool/**,**/cairo/view/**,**/cairo/vm/**,**/cairo/file/**,**/cairo/sql/**,**/cairo/crash/**"
