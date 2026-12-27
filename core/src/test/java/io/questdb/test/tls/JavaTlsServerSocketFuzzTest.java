@@ -2821,8 +2821,11 @@ public class JavaTlsServerSocketFuzzTest {
             final JavaTlsServerSocket socket = h.socket;
             final boolean wasHandshaking = socket.isHandshakeInProgress();
             final int len = rnd.nextInt(16) == 0 ? 0 : Math.min(down.length - serverAccepted, Scenario.ioLen(rnd, sendLenClass));
+            // what the earlier calls presented: a short write may have encrypted any of it without reporting it
+            final int offeredBefore = serverOffered;
             // only grows: a short write may have encrypted bytes that a later, shorter call does not present
             serverOffered = Math.max(serverOffered, serverAccepted + len);
+            final long wireBefore = link.toClient.totalWritten;
             final int n = h.send(down, serverAccepted, len);
             if (socket.isHandshakeInProgress()) {
                 assertEquals("send() must take nothing during the handshake", 0, n);
@@ -2837,7 +2840,20 @@ public class JavaTlsServerSocketFuzzTest {
             serverOffered = Math.max(serverOffered, serverAccepted);
             if (len > 0 && !wasHandshaking) {
                 assertFalse("send() took plaintext after shutdown(SHUT_WR)", isWriteShutdown);
-                assertFalse("send() took plaintext although the peer is gone", isClientGone);
+                if (isClientGone) {
+                    // The transport takes nothing more, so send() cannot put new plaintext on the wire. It may
+                    // still report the bytes of a short write: an earlier call encrypted them and the socket
+                    // took their whole record before the peer left, so they were sent, as a plain socket
+                    // reports what the kernel took ahead of a reset. A call that reports nothing must fail.
+                    assertTrue("send() took nothing from a peer that is gone and did not fail", n > 0);
+                    assertTrue(
+                            "send() took new plaintext although the peer is gone [n=" + n + ", len=" + len
+                                    + ", accepted=" + serverAccepted + ", offeredBefore=" + offeredBefore + ']',
+                            serverAccepted <= offeredBefore
+                    );
+                    assertEquals("send() wrote to a peer that is gone", wireBefore, link.toClient.totalWritten);
+                    assertFalse("send() left ciphertext queued for a peer that is gone", socket.wantsTlsWrite());
+                }
             }
         }
 

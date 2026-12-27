@@ -1360,6 +1360,39 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
+    public void testSendAfterShortWriteReportsBytesSentBeforePeerLeft() throws Exception {
+        // A short write encrypts a record without reporting its plaintext, and tlsIO() then sends the rest of the
+        // record. The caller learns of these bytes when it presents them again. By then they are on the wire,
+        // whatever became of the peer since: send() reports them without touching the transport, as a plain
+        // socket reports what the kernel took ahead of a reset. The first write of new bytes is the one that fails.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var first = pattern(100, 0);
+            putBytes(buf, first);
+            transport.sendBudget = 10;
+            assertEquals("a record the socket took in part reports no plaintext", 0, server.send(buf, first.length));
+            assertTrue(server.wantsTlsWrite());
+            transport.sendBudget = Long.MAX_VALUE;
+            assertEquals(0, server.tlsIO(Socket.WRITE_FLAG));
+            assertFalse(server.wantsTlsWrite());
+            client.pump();
+            client.assertHealthy();
+            assertArrayEquals("the peer has the bytes before send() reports them", first, client.plaintext());
+            final var wireSize = transport.toClient.totalWritten;
+
+            // the peer leaves: every write fails from here on
+            transport.sendErrorCode = Net.EPEERDISCONNECT;
+            assertEquals("the head of the record that was sent", 40, server.send(buf, 40));
+            putBytes(buf, Arrays.copyOfRange(first, 40, first.length));
+            assertEquals("the tail of the record that was sent", 60, server.send(buf, 60));
+            assertFalse(server.wantsTlsWrite());
+
+            putBytes(buf, pattern(16, 100));
+            assertEquals("new bytes reach the transport, which fails", Net.EPEERDISCONNECT, server.send(buf, 16));
+            assertEquals("nothing went out after the peer left", wireSize, transport.toClient.totalWritten);
+        });
+    }
+
+    @Test
     public void testSendAfterShortWriteWithTheSameBytesSendsThemOnce() throws Exception {
         // The caller presents the bytes of a short write again, alone or followed by new ones: send() reports them
         // once the socket has their whole record, and encrypts only the new ones.
