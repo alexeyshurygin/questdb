@@ -97,8 +97,9 @@ public class ReplicationFuzzTest extends AbstractReplicationTest {
     private void run(boolean isPrimaryRestarting, boolean isStoreFaulty, boolean isS3) throws Exception {
         final FuzzRunner fuzzer = new FuzzRunner();
         final Rnd rnd = fuzzer.generateRandom(LOG);
-        // QuestDB refuses a replace-range commit over a Parquet partition, so a run either converts
-        // partitions or replaces ranges, as the storage fuzz tests do; the Parquet runs keep their tables
+        // half of the runs convert partitions to Parquet and back; those runs keep their tables. Every
+        // run commits replace ranges, in the Parquet runs over Parquet partitions too: QuestDB 10.4.0
+        // applies such a commit, where earlier versions refused it.
         final boolean isParquet = rnd.nextBoolean();
         fuzzer.setFuzzProbabilities(
                 0.5 * rnd.nextDouble(), // cancel rows
@@ -117,7 +118,7 @@ public class ReplicationFuzzTest extends AbstractReplicationTest {
                 0.1 * rnd.nextDouble(), // truncate
                 isParquet ? 0.0 : 0.1 * rnd.nextDouble(), // drop the table and create it again
                 rnd.nextDouble(), // set TTL
-                isParquet ? 0.0 : rnd.nextDouble(), // replace-range insert
+                rnd.nextDouble(), // replace-range insert
                 0.1 * rnd.nextDouble(), // symbol access validation
                 0.1 * rnd.nextDouble() // query
         );
