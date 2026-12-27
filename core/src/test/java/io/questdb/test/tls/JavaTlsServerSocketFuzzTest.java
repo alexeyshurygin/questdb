@@ -2853,6 +2853,14 @@ public class JavaTlsServerSocketFuzzTest {
                     );
                     assertEquals("send() wrote to a peer that is gone", wireBefore, link.toClient.totalWritten);
                     assertFalse("send() left ciphertext queued for a peer that is gone", socket.wantsTlsWrite());
+                    // The independent proof: the client decrypts every reported byte from what the wire holds.
+                    client.pump();
+                    client.assertHealthy();
+                    assertTrue(
+                            "send() reported plaintext that never reached the wire [accepted=" + serverAccepted
+                                    + ", received=" + client.received + ']',
+                            client.received >= serverAccepted
+                    );
                 }
             }
         }

@@ -1339,6 +1339,26 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
+    public void testSendAfterShortWriteFailsWhenPeerLeftBeforeFlush() throws Exception {
+        // The peer leaves while part of the record is still queued: it can never decrypt these bytes, so no
+        // later send() may report them, however often the caller presents them again.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var data = pattern(100, 0);
+            putBytes(buf, data);
+            transport.sendBudget = 10;
+            assertEquals(0, server.send(buf, data.length));
+            assertTrue(server.wantsTlsWrite());
+
+            transport.sendErrorCode = Net.EPEERDISCONNECT;
+            assertEquals(Net.EPEERDISCONNECT, server.send(buf, data.length));
+            assertEquals(Net.EPEERDISCONNECT, server.send(buf, 40));
+            client.pump();
+            client.assertHealthy();
+            assertEquals("the peer cannot read a record it has in part", 0, client.plaintext().length);
+        });
+    }
+
+    @Test
     public void testSendAfterShortWriteMustPresentTheSameBytes() throws Exception {
         // After a short write the record is encrypted and partly on the wire: the caller must present the same
         // bytes again. Different bytes would land behind what the peer already has, so send() fails instead.
