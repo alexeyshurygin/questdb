@@ -26,8 +26,13 @@
 package io.questdb.test.replication;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.wal.WalUtils;
+import io.questdb.griffin.SqlException;
 import io.questdb.replication.ReplicatedCairoEngine.EngineRole;
 import io.questdb.replication.ReplicationWalDirectoryPolicy;
+import io.questdb.replication.StoreKeys;
+import io.questdb.replication.codec.IndexTable;
+import io.questdb.replication.codec.ReplicationIndex;
 import io.questdb.std.Rnd;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
@@ -130,6 +135,60 @@ public class ReplicationDataTest extends AbstractReplicationTest {
                 primary.execute("INSERT INTO old VALUES ('2024-01-04', 4)");
                 awaitSame(primary, replica, "old");
                 replica.assertSql("SELECT count() n FROM old", "n\n4\n");
+            }
+        });
+    }
+
+    @Test
+    public void testReplicatedTableIsNotConvertedToNonWal() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String p = nodeRoot("p");
+            final String r = nodeRoot("r");
+            final Path convertFile;
+            writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                primary.execute("CREATE TABLE local (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                primary.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                convertFile = Paths.get(p, "db", primary.getEngine().verifyTableName("t").getDirName(), WalUtils.CONVERT_FILE_NAME);
+                // the conversion would delete the sequencer and the WAL the store continues from
+                try {
+                    primary.getEngine().execute("ALTER TABLE t SET TYPE BYPASS WAL", primary.getSqlExecutionContext());
+                    Assert.fail("a primary accepted the conversion of a replicated table");
+                } catch (SqlException e) {
+                    TestUtils.assertEquals("cannot convert a replicated table to non-WAL, drop and create the table again instead", e.getFlyweightMessage());
+                    Assert.assertEquals("ALTER TABLE ".length(), e.getPosition());
+                }
+                Assert.assertFalse(Files.exists(convertFile));
+                // a request for the type the table has cancels a pending one and stays allowed, and so
+                // does the conversion of a table that is not replicated
+                primary.execute("ALTER TABLE t SET TYPE WAL");
+                primary.execute("ALTER TABLE local SET TYPE WAL");
+                primary.execute("ALTER TABLE local SET TYPE BYPASS WAL");
+                awaitApplied(primary, "t");
+                awaitUploaded(primary, "t");
+            }
+            // a run with replication off accepts the request, which a start acts on
+            writeConfiguration(p, "none");
+            try (TestServerMain plain = start(p)) {
+                plain.execute("ALTER TABLE t SET TYPE BYPASS WAL");
+                Assert.assertTrue(Files.exists(convertFile));
+            }
+            // a start with replication on cancels it: the table stays a WAL table and keeps replicating
+            writeConfiguration(p, "primary");
+            writeConfiguration(r, "replica");
+            try (TestServerMain primary = start(p); TestServerMain replica = start(r)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                awaitRole(replica, EngineRole.REPLICA);
+                Assert.assertFalse(Files.exists(convertFile));
+                primary.assertSql("SELECT walEnabled FROM tables() WHERE table_name = 't'", "walEnabled\ntrue\n");
+                primary.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitSame(primary, replica, "t");
+                replica.assertSql("SELECT count() n FROM t", "n\n2\n");
+                final IndexTable entry = liveEntry(readIndex(), "t");
+                Assert.assertEquals(1, entry.getFirstTxn());
+                Assert.assertEquals(2, entry.getLastTxn());
             }
         });
     }
@@ -243,6 +302,158 @@ public class ReplicationDataTest extends AbstractReplicationTest {
     }
 
     @Test
+    public void testTableConvertedToWalNeedsCheckpointCopy() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String p = nodeRoot("p");
+            final String r = nodeRoot("r");
+            writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("CREATE TABLE c (ts TIMESTAMP, v LONG, s SYMBOL) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+                primary.execute("INSERT INTO c VALUES ('2024-01-01', 1, 'a'), ('2024-01-02', 2, 'b')");
+                primary.execute("ALTER TABLE c SET TYPE WAL");
+            }
+            // the start converts the table: it is a WAL table now, with two rows no transaction carries
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.assertSql("SELECT walEnabled FROM tables() WHERE table_name = 'c'", "walEnabled\ntrue\n");
+                primary.execute("INSERT INTO c VALUES ('2024-01-03', 3, 'c')");
+                primary.execute("CREATE TABLE fresh (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                primary.execute("INSERT INTO fresh VALUES ('2024-01-01', 1)");
+                awaitApplied(primary, "c");
+                awaitUploaded(primary, "c");
+                awaitUploaded(primary, "fresh");
+                TestUtils.assertEventually(() -> {
+                    final ReplicationIndex index = readIndex();
+                    Assert.assertEquals(1, liveEntry(index, "c").getLastTxn());
+                    Assert.assertEquals(1, liveEntry(index, "fresh").getLastTxn());
+                }, 60);
+                final ReplicationIndex index = readIndex();
+                // the store can build the table that started empty, and has no create manifest for the other
+                Assert.assertEquals(1, liveEntry(index, "c").getFirstTxn());
+                Assert.assertTrue(Files.exists(Paths.get(storeRoot, StoreKeys.create(liveEntry(index, "fresh").getKey()))));
+                Assert.assertFalse(Files.exists(Paths.get(storeRoot, StoreKeys.create(liveEntry(index, "c").getKey()))));
+                // the converted table's sequencer says so on disk, for the starts to come
+                final Path convertedSeq = Paths.get(p, "db", liveEntry(index, "c").getDirName(), WalUtils.SEQ_DIR);
+                final Path freshSeq = Paths.get(p, "db", liveEntry(index, "fresh").getDirName(), WalUtils.SEQ_DIR);
+                Assert.assertTrue(Files.exists(convertedSeq.resolve(ReplicationWalDirectoryPolicy.PREEXISTING_MARKER)));
+                Assert.assertFalse(Files.exists(freshSeq.resolve(ReplicationWalDirectoryPolicy.PREEXISTING_MARKER)));
+
+                writeConfiguration(r, "replica");
+                try (TestServerMain replica = start(r)) {
+                    awaitRole(replica, EngineRole.REPLICA);
+                    awaitSame(primary, replica, "fresh");
+                    // one more round, which starts after the one that built the table has finished
+                    primary.execute("INSERT INTO fresh VALUES ('2024-01-02', 2)");
+                    awaitSame(primary, replica, "fresh");
+                    // an empty replica does not start the converted table from its third row
+                    Assert.assertNull(replica.getEngine().getTableTokenIfExists("c"));
+                }
+            }
+            // a replica bootstrapped from a copy of the primary's database follows the table
+            TestUtils.removeTestPath(r + File.separator + "db");
+            copyDirectory(Paths.get(p, "db"), Paths.get(r, "db"));
+            try (TestServerMain primary = start(p); TestServerMain replica = start(r)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                awaitRole(replica, EngineRole.REPLICA);
+                primary.execute("INSERT INTO c VALUES ('2024-01-04', 4, 'a')");
+                awaitSame(primary, replica, "c");
+                replica.assertSql("SELECT ts, v, s FROM c ORDER BY ts", """
+                        ts\tv\ts
+                        2024-01-01T00:00:00.000000Z\t1\ta
+                        2024-01-02T00:00:00.000000Z\t2\tb
+                        2024-01-03T00:00:00.000000Z\t3\tc
+                        2024-01-04T00:00:00.000000Z\t4\ta
+                        """);
+            }
+        });
+    }
+
+    @Test
+    public void testTableThatChangedItsTypeWhileReplicationWasOff() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String p = nodeRoot("p");
+            final String oldKey;
+            final String dirName;
+            writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                primary.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                primary.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitApplied(primary, "t");
+                awaitUploaded(primary, "t");
+                TestUtils.assertEventually(() -> Assert.assertEquals(2, liveEntry(readIndex(), "t").getLastTxn()), 60);
+                oldKey = liveEntry(readIndex(), "t").getKey();
+                dirName = liveEntry(readIndex(), "t").getDirName();
+            }
+            // with replication off the table becomes a non-WAL table: its sequencer and WAL are gone
+            writeConfiguration(p, "none");
+            try (TestServerMain plain = start(p)) {
+                plain.execute("ALTER TABLE t SET TYPE BYPASS WAL");
+            }
+            try (TestServerMain plain = start(p)) {
+                plain.assertSql("SELECT walEnabled FROM tables() WHERE table_name = 't'", "walEnabled\nfalse\n");
+                Assert.assertFalse(Files.exists(Paths.get(p, "db", dirName, WalUtils.SEQ_DIR)));
+            }
+            // The node comes back as the primary: the table is its own now, and the history the store
+            // holds for it ends.
+            writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                TestUtils.assertEventually(() -> {
+                    final IndexTable ended = entry(readIndex(), oldKey);
+                    Assert.assertTrue(ended.isDropped());
+                    Assert.assertEquals(2, ended.getLastTxn());
+                }, 60);
+                primary.execute("INSERT INTO t VALUES ('2024-01-03', 3)");
+                primary.assertSql("SELECT count() n FROM t", "n\n3\n");
+            }
+            // back to a WAL table, again with replication off: a new sequencer that starts at transaction 1
+            writeConfiguration(p, "none");
+            try (TestServerMain plain = start(p)) {
+                plain.execute("ALTER TABLE t SET TYPE WAL");
+            }
+            try (TestServerMain plain = start(p)) {
+                plain.assertSql("SELECT walEnabled FROM tables() WHERE table_name = 't'", "walEnabled\ntrue\n");
+            }
+            writeConfiguration(p, "primary");
+            final String newKey;
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("INSERT INTO t VALUES ('2024-01-04', 4)");
+                awaitApplied(primary, "t");
+                awaitUploaded(primary, "t");
+                TestUtils.assertEventually(() -> Assert.assertEquals(1, liveEntry(readIndex(), "t").getLastTxn()), 60);
+                final ReplicationIndex index = readIndex();
+                final IndexTable entry = liveEntry(index, "t");
+                newKey = entry.getKey();
+                // its own history in the store, apart from the one that ended, and nothing to build it from
+                Assert.assertNotEquals(oldKey, newKey);
+                Assert.assertEquals(dirName, entry.getDirName());
+                Assert.assertEquals(1, entry.getFirstTxn());
+                Assert.assertFalse(Files.exists(Paths.get(storeRoot, StoreKeys.create(newKey))));
+                Assert.assertTrue(entry(index, oldKey).isDropped());
+                Assert.assertEquals(2, entry(index, oldKey).getLastTxn());
+                primary.assertSql("SELECT count() n FROM t", "n\n4\n");
+            }
+            // a restart goes on with the new history, although the index lists the directory twice
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.PRIMARY);
+                primary.execute("INSERT INTO t VALUES ('2024-01-05', 5)");
+                awaitApplied(primary, "t");
+                awaitUploaded(primary, "t");
+                TestUtils.assertEventually(() -> Assert.assertEquals(2, liveEntry(readIndex(), "t").getLastTxn()), 60);
+                final ReplicationIndex index = readIndex();
+                Assert.assertEquals(newKey, liveEntry(index, "t").getKey());
+                Assert.assertEquals(1, liveEntry(index, "t").getFirstTxn());
+                Assert.assertTrue(entry(index, oldKey).isDropped());
+                primary.assertSql("SELECT count() n FROM t", "n\n5\n");
+            }
+        });
+    }
+
+    @Test
     public void testUploadMarkersComeOff() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String p = nodeRoot("p");
@@ -272,6 +483,35 @@ public class ReplicationDataTest extends AbstractReplicationTest {
                 }
             }
         }
+    }
+
+    // the entry of a table key
+    private static IndexTable entry(ReplicationIndex index, String key) {
+        Assert.assertNotNull("the store holds no index", index);
+        for (int i = 0, n = index.getTables().size(); i < n; i++) {
+            final IndexTable t = index.getTables().getQuick(i);
+            if (t.getKey().equals(key)) {
+                return t;
+            }
+        }
+        throw new AssertionError("the index does not list " + key);
+    }
+
+    // the entry of a table that is not dropped, by name
+    private static IndexTable liveEntry(ReplicationIndex index, String tableName) {
+        Assert.assertNotNull("the store holds no index", index);
+        IndexTable found = null;
+        for (int i = 0, n = index.getTables().size(); i < n; i++) {
+            final IndexTable t = index.getTables().getQuick(i);
+            if (t.getTableName().equals(tableName) && !t.isDropped()) {
+                Assert.assertNull("the index lists two live tables named " + tableName, found);
+                found = t;
+            }
+        }
+        if (found == null) {
+            throw new AssertionError("the index lists no live table named " + tableName);
+        }
+        return found;
     }
 
     private static long markers(Path tableDir) {

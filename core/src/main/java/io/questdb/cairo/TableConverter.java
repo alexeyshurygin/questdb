@@ -105,6 +105,20 @@ public class TableConverter {
                         if (!walEnabled
                                 && existingToken != null
                                 && existingToken.isWal()
+                                && !engine.isConversionToNonWalAllowed(existingToken)) {
+                            // Replication: the object store and the replicas continue from this table's
+                            // sequencer and WAL, which the conversion deletes.
+                            LOG.critical().$("cancelled the pending conversion to non-WAL, the table is replicated; drop and create the table again to make it non-WAL [table=")
+                                    .$(existingToken).I$();
+                            path.trimTo(rootLen).concat(dirNameSink).concat(CONVERT_FILE_NAME);
+                            if (!ff.removeQuiet(path.$())) {
+                                LOG.critical().$("could not remove _convert file [path=").$(path).I$();
+                            }
+                            continue;
+                        }
+                        if (!walEnabled
+                                && existingToken != null
+                                && existingToken.isWal()
                                 && !tableNameRegistry.isWalTableDropped(dirName)) {
                             // The conversion below deletes the WAL, so apply it first. A replay that cannot
                             // finish throws, and the table stays a WAL table.

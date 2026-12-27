@@ -752,6 +752,11 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         for (int i = 0, n = tables.size(); i < n && isRunning; i++) {
             final IndexTable t = tables.getQuick(i);
             final TableToken token = engine.getTableTokenByDirName(t.getDirName());
+            if (token != null && !isSameHistory(t, token)) {
+                // converted to a non-WAL table, or to one and back, while replication was off: nothing of
+                // the store applies to the table any more, and prepareUploaders() ends the entry
+                continue;
+            }
             final TableReplayer r = replayers.computeIfAbsent(t.getKey(), TableReplayer::new);
             if (token == null && !t.isDropped() && droppedToken(t.getDirName()) != null) {
                 // This node dropped the table and stopped before the drop reached the store. The table is
@@ -1187,13 +1192,42 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             // last one, and no writer flushes the table again; an apply still running when the drop
             // landed can publish a save point afterwards and leave the frontier below the drop for good.
             if (tracker != null && !tracker.isDropped()) {
+                final long pending = u.getPendingTxn();
                 final long durable = tracker.getLocalDurableSeqTxn();
-                if (durable >= 0 && durable < last && durable >= u.getPendingTxn()) {
+                if (last <= pending || durable >= last) {
+                    return last;
+                }
+                if (durable >= pending) {
                     return durable;
                 }
+                // The frontier says nothing about the records after the uploaded ones: no writer flushed
+                // the log since the start, or the uploads ran ahead of it. Those records may be in the
+                // page cache only, so the log is flushed here, from the first of them on, before any goes
+                // up. The writers made their own segment files durable before they sequenced.
+                final long covered;
+                try {
+                    covered = engine.getTableSequencerAPI().fdatasyncTxnLog(u.getToken(), pending + 1);
+                } catch (CairoException e) {
+                    if (e.isTableDropped()) {
+                        // dropped, with a tracker that does not say so: the drop flushed the log, as above
+                        return last;
+                    }
+                    throw e;
+                }
+                return Math.max(pending, Math.min(last, covered));
             }
         }
         return last;
+    }
+
+    /**
+     * Whether the local table is the WAL table whose history the index entry holds. It is not after a
+     * conversion to non-WAL, which removes the sequencer, nor after one back to WAL, which creates a
+     * new one that numbers its transactions from 1 again. A node converts a table only at a start with
+     * replication off: with replication on it refuses the conversion.
+     */
+    private boolean isSameHistory(IndexTable t, TableToken token) {
+        return token.isWal() && t.getTableId() == token.getTableId() && t.getCreateTimestamp() == readCreateTimestamp(token);
     }
 
     private long localLastTxn(TableUploader u) {
@@ -1238,10 +1272,20 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
 
     private void prepareUploaders(@Nullable ReplicationIndex idx) {
         final HashMap<String, IndexTable> stored = new HashMap<>();
+        // a directory can be listed twice: a history that ended, see isSameHistory(), and its successor
+        final HashMap<String, IndexTable> ended = new HashMap<>();
         if (idx != null) {
             for (int i = 0, n = idx.getTables().size(); i < n; i++) {
                 final IndexTable t = idx.getTables().getQuick(i);
-                stored.put(t.getDirName(), t);
+                final IndexTable other = stored.get(t.getDirName());
+                if (other == null) {
+                    stored.put(t.getDirName(), t);
+                } else if (other.isDropped() && !t.isDropped()) {
+                    stored.put(t.getDirName(), t);
+                    ended.put(t.getDirName(), other);
+                } else {
+                    ended.put(t.getDirName(), t);
+                }
             }
         }
         final ObjHashSet<TableToken> tokens = new ObjHashSet<>();
@@ -1255,8 +1299,18 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             if (!policy.isReplicated(token)) {
                 continue;
             }
-            final IndexTable t = stored.remove(token.getDirName());
+            IndexTable t = stored.get(token.getDirName());
             final long local = engine.getTableSequencerAPI().lastTxn(token);
+            if (t != null && !isSameHistory(t, token)) {
+                // The table was converted to non-WAL and back while replication was off, and its
+                // transaction numbers started over. The old history ends below; the table goes on as one
+                // that existed before replication.
+                LOG.advisory().$("table's WAL history started over while replication was off; replicas need a new checkpoint copy of it [table=")
+                        .$(token).$(", storeLastTxn=").$(t.getLastTxn()).I$();
+                t = null;
+            } else {
+                stored.remove(token.getDirName());
+            }
             final TableUploader u;
             if (t != null && !t.isDropped()) {
                 u = new TableUploader(token, t, true);
@@ -1281,9 +1335,46 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 LOG.advisory().$("table was dropped before its drop was uploaded, uploading it now [table=").$(dropped).I$();
                 continue;
             }
+            if (!t.isDropped() && engine.getTableTokenByDirName(t.getDirName()) != null) {
+                // The table is still here, but not with the history the entry describes, see
+                // isSameHistory(). The entry ends as a dropped table's does, without a drop record:
+                // replicas keep the copy they hold and get nothing more for it, and the cleaner frees
+                // the store.
+                t.setDropped(engine.getConfiguration().getMicrosecondClock().getTicks());
+                LOG.advisory().$("table changed its type while replication was off, its replicated history ends; replicas keep their copy as it is [table=")
+                        .$safe(t.getTableName()).$(", dirName=").$safe(t.getDirName()).$(", storeLastTxn=").$(t.getLastTxn()).I$();
+            }
             retainedEntries.put(t.getDirName(), t);
         }
+        for (IndexTable t : ended.values()) {
+            retainedEntries.putIfAbsent(t.getDirName(), t);
+        }
         isUploadersPrepared = true;
+    }
+
+    /**
+     * Marks dirty every table whose sequencer is ahead of its uploads. The commit callbacks do that for
+     * each transaction but one kind: the sequencer reports no structural change or rename of a table
+     * whose WAL apply is suspended, so such a transaction would wait for the table's next data commit.
+     * Runs with every keepalive; the tracker follows the log for every transaction, suspended or not.
+     */
+    private void markLaggingTablesDirty() {
+        final TableSequencerAPI api = engine.getTableSequencerAPI();
+        for (TableUploader u : uploaders.values()) {
+            final long pending;
+            final TableToken token;
+            synchronized (u) {
+                if (u.isDropCommitted()) {
+                    continue;
+                }
+                pending = u.getPendingTxn();
+                token = u.getToken();
+            }
+            final SeqTxnTracker tracker = api.getTxnTrackerIfExists(token);
+            if (tracker != null && tracker.getSeqTxn() > pending) {
+                dirtyTables.put(token.getDirName(), Boolean.TRUE);
+            }
+        }
     }
 
     private Thread newThread(Runnable r, String name) {
@@ -1297,8 +1388,13 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         final FilesFacade ff = engine.getConfiguration().getFilesFacade();
         path.of(engine.getConfiguration().getDbRoot()).concat(token.getDirName()).concat(WalUtils.SEQ_DIR).slash()
                 .put(ReplicationWalDirectoryPolicy.UPLOAD_PENDING_MARKER);
-        // a sequencer created under replication carries the marker, and all of its WAL is still here
-        final boolean isCreatedUnderReplication = ff.exists(path.$());
+        // A sequencer created under replication carries the marker, and all of its WAL is still here. One
+        // that also carries the other marker belongs to a table that held data before its first
+        // replicated transaction: it existed before replication, or was converted from a non-WAL table.
+        final boolean hasPendingMarker = ff.exists(path.$());
+        final int seqLen = path.size() - ReplicationWalDirectoryPolicy.UPLOAD_PENDING_MARKER.length();
+        final boolean isCreatedUnderReplication = hasPendingMarker
+                && !ff.exists(path.trimTo(seqLen).put(ReplicationWalDirectoryPolicy.PREEXISTING_MARKER).$());
         final IndexTable t = new IndexTable().of(
                 token.getTableId(),
                 readCreateTimestamp(token),
@@ -1312,10 +1408,16 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         if (!isCreatedUnderReplication) {
             LOG.advisory().$("table existed before replication; replicas need a checkpoint copy of it [table=").$(token)
                     .$(", firstReplicatedTxn=").$(t.getFirstTxn()).I$();
-            // keep its sequencer until its drop, if any, is uploaded
-            policy.initDirectory(path.of(engine.getConfiguration().getDbRoot()).concat(token.getDirName()).concat(WalUtils.SEQ_DIR).slash(), token);
+            // Keep its sequencer until its drop, if any, is uploaded. The other marker goes first: a start
+            // that finds the pending marker alone takes the table for one created under replication.
+            path.of(engine.getConfiguration().getDbRoot()).concat(token.getDirName()).concat(WalUtils.SEQ_DIR).slash();
+            policy.markPreexisting(path);
+            policy.initDirectory(path, token);
         }
-        return new TableUploader(token, t, false);
+        // The create manifest builds an empty table, which is what a table created under replication was
+        // before its first transaction. A table that held data before it has none: a replica without a
+        // copy of it must not start it empty, and one bootstrapped from a checkpoint needs no manifest.
+        return new TableUploader(token, t, !isCreatedUnderReplication);
     }
 
     // a thread of the worker pool
@@ -1572,6 +1674,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             }
             final boolean isWindowDue = firstDirtyNanos != 0 && nanoTime() - firstDirtyNanos >= TimeUnit.MILLISECONDS.toNanos(window);
             final boolean isKeepaliveDue = isKeepaliveDue();
+            if (isKeepaliveDue) {
+                markLaggingTablesDirty();
+            }
             // a new table sets isNonDataPending unless structural changes wait for the window too
             final boolean isUploadDue = isNonDataPending || isWindowDue;
             if (isUploadDue || isKeepaliveDue) {
@@ -1749,7 +1854,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 if (!t.isDropped() && droppedToken(t.getDirName()) == null) {
                     return t.getTableName();
                 }
-            } else if (t.isDropped() || engine.getTableSequencerAPI().lastTxn(token) < t.getLastTxn()) {
+            } else if (isSameHistory(t, token) && (t.isDropped() || engine.getTableSequencerAPI().lastTxn(token) < t.getLastTxn())) {
+                // a table that left replication here, see isSameHistory(), has nothing to be behind in
                 return t.getTableName();
             }
         }

@@ -98,6 +98,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -1024,6 +1025,142 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testTailRepairKeepsLaterTransactionsOfASegmentWhileItRewritesEarlierOnes() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String a = newDir("repair-order-a");
+            final String b = newDir("repair-order-b");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (ReplicatedCairoEngine primary = newEngine(a, ReplicationRole.PRIMARY);
+                 ReplicationWorker pw = worker(store, primary, a)) {
+                primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                primary.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                primary.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                // one upload per transaction: the segment goes up as two deltas
+                final TableToken token = primary.verifyTableName("t");
+                final TableUploader u = new TableUploader(token, new IndexTable().of(token.getTableId(), 7, token.getDirName(), "t",
+                        IndexTable.KIND_TABLE, 4), false);
+                Assert.assertEquals(1, u.upload(primary, pw, EPOCH, 1, 1_000));
+                Assert.assertEquals(1, u.upload(primary, pw, EPOCH, 2, 1_000));
+                u.onCommitted();
+                final IndexTable entry = copy(u.getEntry());
+                final TxnPart part = decodePart(store.getBytes(StoreKeys.seqPart(entry.getKey(), 0, EPOCH)));
+                final TxnRecord first = part.getRecord(1);
+                final TxnRecord second = part.getRecord(2);
+                Assert.assertEquals(first.getWalId(), second.getWalId());
+                Assert.assertEquals(first.getSegmentId(), second.getSegmentId());
+                Assert.assertEquals(0, first.getSegmentTxn());
+                Assert.assertEquals(1, second.getSegmentTxn());
+                Assert.assertEquals(0, first.getDeltaLastSegmentTxn());
+                Assert.assertEquals(1, second.getDeltaFirstSegmentTxn());
+                final String secondDeltaKey = StoreKeys.segmentDelta(entry.getKey(), second.getWalId(), second.getSegmentId(),
+                        second.getDeltaFirstSegmentTxn(), second.getDeltaLastSegmentTxn(), second.getDeltaEpoch());
+
+                // the replica replays both transactions and stops before the apply job ran
+                try (ReplicatedCairoEngine replica = newEngine(b, ReplicationRole.REPLICA);
+                     ReplicationWorker rw = worker(store, replica, b)) {
+                    Assert.assertEquals(2, new TableReplayer(entry.getKey()).replay(replica, entry, rw, null, 100));
+                }
+                final java.nio.file.Path segment = Paths.get(b, "db", token.getDirName(), WalUtils.WAL_NAME_BASE + first.getWalId(),
+                        String.valueOf(first.getSegmentId()));
+                final java.nio.file.Path event = segment.resolve(WalUtils.EVENT_FILE_NAME);
+                // where the second record starts, and its length there
+                final int secondRecordOffset = (int) readLong(segment.resolve(WalUtils.EVENT_INDEX_FILE_NAME), 8);
+                final int secondRecordLength = readInt(event, secondRecordOffset);
+                Assert.assertTrue(String.valueOf(secondRecordLength), secondRecordLength > 0);
+                Assert.assertEquals(1, readInt(event, (int) WalUtils.WALE_MAX_TXN_OFFSET_32));
+
+                try (ReplicatedCairoEngine replica = newEngine(b, ReplicationRole.REPLICA);
+                     ReplicationWorker rw = worker(store, replica, b)) {
+                    // The restart repairs both transactions. When it asks for the second delta, it wrote the
+                    // first one again: a WAL apply reading the segment then must still find both transactions.
+                    final int[] seen = {Integer.MIN_VALUE, Integer.MIN_VALUE};
+                    final AtomicInteger secondDeltaGets = new AtomicInteger();
+                    store.setFaultHook((op, key) -> {
+                        if (op.equals("get") && key.equals(secondDeltaKey) && secondDeltaGets.getAndIncrement() == 0) {
+                            try {
+                                seen[0] = readInt(event, (int) WalUtils.WALE_MAX_TXN_OFFSET_32);
+                                seen[1] = readInt(event, secondRecordOffset);
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        }
+                    });
+                    try {
+                        final TableReplayer replayer = new TableReplayer(entry.getKey());
+                        Assert.assertEquals(0, replayer.replay(replica, entry, rw, null, 100));
+                        Assert.assertNull(replayer.getStaleReason());
+                    } finally {
+                        store.setFaultHook(null);
+                    }
+                    Assert.assertEquals("the repair read the second delta", 1, secondDeltaGets.get());
+                    Assert.assertEquals("the header names both transactions", 1, seen[0]);
+                    Assert.assertEquals("the second record is whole", secondRecordLength, seen[1]);
+                    // and the repair leaves the segment as the primary wrote it
+                    Assert.assertEquals(1, readInt(event, (int) WalUtils.WALE_MAX_TXN_OFFSET_32));
+                    Assert.assertEquals(secondRecordLength, readInt(event, secondRecordOffset));
+                    TestUtils.drainWalQueue(replica);
+                    Assert.assertFalse(replica.getTableSequencerAPI().isSuspended(replica.verifyTableName("t")));
+                    Assert.assertEquals("""
+                            ts\tv
+                            2024-01-01T00:00:00.000000Z\t1
+                            2024-01-02T00:00:00.000000Z\t2
+                            """, rows(replica, "t", "ts"));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTailRepairLeavesAppliedTransactionsAloneBeforeTheTrackerKnowsThem() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String a = newDir("repair-applied-a");
+            final String b = newDir("repair-applied-b");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (ReplicatedCairoEngine primary = newEngine(a, ReplicationRole.PRIMARY);
+                 ReplicationWorker pw = worker(store, primary, a)) {
+                final IndexTable entry = uploadSample(primary, pw);
+                // the replica replays all three transactions and applies them to the table
+                try (ReplicatedCairoEngine replica = newEngine(b, ReplicationRole.REPLICA);
+                     ReplicationWorker rw = worker(store, replica, b)) {
+                    Assert.assertEquals(3, new TableReplayer(entry.getKey()).replay(replica, entry, rw, null, 100));
+                    TestUtils.drainWalQueue(replica);
+                    Assert.assertEquals(SAMPLE_ROWS, rows(replica, "t", "ts"));
+                }
+                // a delta that names another segment stops the table that reads it
+                final TxnRecord first = decodePart(store.getBytes(StoreKeys.seqPart(entry.getKey(), 0, EPOCH))).getRecord(1);
+                store.putRaw(StoreKeys.segmentDelta(entry.getKey(), first.getWalId(), first.getSegmentId(),
+                        first.getDeltaFirstSegmentTxn(), first.getDeltaLastSegmentTxn(), first.getDeltaEpoch()),
+                        deltaHeader(first.getWalId(), first.getSegmentId() + 1, first.getDeltaFirstSegmentTxn(), first.getDeltaLastSegmentTxn()));
+
+                try (ReplicatedCairoEngine replica = newEngine(b, ReplicationRole.REPLICA);
+                     ReplicationWorker rw = worker(store, replica, b)) {
+                    final TableToken token = replica.verifyTableName("t");
+                    // no WAL job ran since the start: the sequencer's tracker does not know yet what the
+                    // table applied, and the table's own files say that it applied everything
+                    Assert.assertFalse(replica.getTableSequencerAPI().isTxnTrackerInitialised(token));
+                    final List<String> deltaGets = Collections.synchronizedList(new ArrayList<>());
+                    store.setFaultHook((op, key) -> {
+                        if (op.equals("get") && key.contains("/wal/")) {
+                            deltaGets.add(key);
+                        }
+                    });
+                    try {
+                        final TableReplayer replayer = new TableReplayer(entry.getKey());
+                        Assert.assertEquals(0, replayer.replay(replica, entry, rw, null, 100));
+                        Assert.assertNull(replayer.getStaleReason());
+                    } finally {
+                        store.setFaultHook(null);
+                    }
+                    Assert.assertEquals("WAL data of applied transactions was downloaded again", List.of(), deltaGets);
+                    TestUtils.drainWalQueue(replica);
+                    Assert.assertFalse(replica.getTableSequencerAPI().isSuspended(token));
+                    Assert.assertEquals(SAMPLE_ROWS, rows(replica, "t", "ts"));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUnappliedTailRepairKeepsLocalDataTheStoreNoLongerHolds() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String a = newDir("repair-missing-a");
@@ -1485,6 +1622,10 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
         final int offset = 76 + (int) (txn - 1) * 28;
         log.putLong(offset, structureVersion).putInt(offset + 8, walId).putInt(offset + 12, segmentId).putInt(offset + 16, segmentTxn)
                 .putLong(offset + 20, 1_000_000L * txn);
+    }
+
+    private static int readInt(java.nio.file.Path file, int offset) throws Exception {
+        return ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.LITTLE_ENDIAN).getInt(offset);
     }
 
     private static long readLong(java.nio.file.Path file, long offset) throws Exception {

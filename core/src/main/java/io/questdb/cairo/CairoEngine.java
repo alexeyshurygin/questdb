@@ -2762,7 +2762,16 @@ public class CairoEngine implements Closeable, WriterSource {
         tableIdGenerator.ensureAtLeast(minTableId);
     }
 
-    public Lock getRoleSwitchReadLock() {
+    /**
+     * Replication: whether a WAL table may be converted to non-WAL on this node. A replicated node
+     * refuses it for the tables it replicates: the conversion deletes the WAL and the sequencer that
+     * the object store and the replicas continue from.
+     */
+    public boolean isConversionToNonWalAllowed(TableToken tableToken) {
+        return true;
+    }
+
+        public Lock getRoleSwitchReadLock() {
         return roleSwitchReadLock;
     }
 

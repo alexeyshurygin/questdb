@@ -32,11 +32,14 @@ import io.questdb.cairo.CheckpointListener;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.cairo.wal.seq.TableTransactionLogV1;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.replication.IndexClient;
 import io.questdb.replication.ReplicatedCairoEngine;
@@ -65,6 +68,9 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -78,6 +84,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * The replication service of a node driven directly, engine and service built as the server builds
@@ -1011,6 +1018,86 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testPrimaryFlushesTheLogBeforeUploadingPastAnUnsetDurableFrontier() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("unset-frontier");
+            final MemoryObjectStore memory = new MemoryObjectStore();
+            final AtomicBoolean isArmed = new AtomicBoolean();
+            final CountDownLatch blocked = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final java.nio.file.Path[] txnLog = new java.nio.file.Path[1];
+            // the log's own note of the first transaction that no flush covered, read when a log part goes up
+            final AtomicLong unsyncedFromAtUpload = new AtomicLong(Long.MIN_VALUE);
+            final FaultyObjectStore store = new FaultyObjectStore(memory, new FaultyObjectStore.Hook() {
+                @Override
+                public void before(String op, String key) {
+                    if (!op.equals("put")) {
+                        return;
+                    }
+                    // holds the coordinator in an index write while the test commits
+                    if (key.equals(IndexClient.INDEX_KEY) && isThread(COORDINATOR_THREAD) && isArmed.compareAndSet(true, false)) {
+                        blocked.countDown();
+                        holdRequest(release);
+                    } else if (key.contains("/seq/") && txnLog[0] != null) {
+                        unsyncedFromAtUpload.compareAndSet(Long.MIN_VALUE, unsyncedFrom(txnLog[0]));
+                    }
+                }
+            });
+            // The adaptive commit mode with a group window that never ends in this test: a commit returns
+            // with its sequencer record in the page cache, and no writer flushes the log.
+            final Supplier<CairoConfiguration> configuration = () -> new DefaultTestCairoConfiguration(dir + File.separator + "db", dir) {
+                @Override
+                public long getAdaptiveCommitGroupWindowUs() {
+                    return 3_600_000_000L;
+                }
+
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.ADAPTIVE;
+                }
+            };
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, configuration.get(), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            }
+            // after a restart the table's durable frontier is unset until a writer flushes the log
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, configuration.get(), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                final TableToken token = node.engine.verifyTableName("t");
+                final java.nio.file.Path log = Paths.get(dir, "db", token.getDirName(), WalUtils.SEQ_DIR, WalUtils.TXNLOG_FILE_NAME);
+                // the writer stays open: it flushes the log when its window ends or when it closes
+                try (WalWriter writer = node.engine.getWalWriter(token)) {
+                    try {
+                        isArmed.set(true);
+                        await(blocked);
+                        final TableWriter.Row row = writer.newRow(1_704_067_200_000_000L);
+                        row.putLong(1, 1);
+                        row.append();
+                        writer.commit();
+                        Assert.assertEquals(1, node.engine.getTableSequencerAPI().lastTxn(token));
+                        final SeqTxnTracker tracker = node.engine.getTableSequencerAPI().getTxnTrackerIfExists(token);
+                        Assert.assertNotNull(tracker);
+                        Assert.assertEquals(-1, tracker.getLocalDurableSeqTxn());
+                        // no flush covered the record of transaction 1
+                        Assert.assertTrue(String.valueOf(unsyncedFrom(log)), unsyncedFrom(log) <= 1);
+                        txnLog[0] = log;
+                    } finally {
+                        release.countDown();
+                    }
+                    awaitUploaded(node, "t", 1);
+                    // the record was flushed before its log part went up, and not by the writer
+                    Assert.assertEquals(2, unsyncedFromAtUpload.get());
+                    Assert.assertEquals(1, entry(readIndex(memory), "t").getLastTxn());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRefusedReadAfterAFailedTakeoverWriteIsReportedAndRetried() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String dir = newDir("refused");
@@ -1467,6 +1554,36 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testStructuralChangesOfASuspendedTableAreUploaded() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("suspended-alter");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (Node node = newNode(dir, config(dir, ReplicationRole.PRIMARY), store)) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                awaitUploaded(node, "t", 1);
+                final TableToken token = node.engine.verifyTableName("t");
+                node.engine.execute("ALTER TABLE t SUSPEND WAL");
+                Assert.assertTrue(node.engine.getTableSequencerAPI().isSuspended(token));
+                // the sequencer reports neither change to the WAL listener while the table is suspended
+                node.engine.execute("ALTER TABLE t ADD COLUMN x INT");
+                node.engine.execute("RENAME TABLE t TO u");
+                final TableToken renamed = node.engine.verifyTableName("u");
+                Assert.assertEquals(3, node.engine.getTableSequencerAPI().lastTxn(renamed));
+                Assert.assertTrue(node.engine.getTableSequencerAPI().isSuspended(renamed));
+                // and yet both reach the store with no further commit to the table
+                TestUtils.assertEventually(() -> {
+                    final IndexTable entry = entry(readIndex(store), "u");
+                    Assert.assertEquals(3, entry.getLastTxn());
+                    Assert.assertEquals(token.getDirName(), entry.getDirName());
+                }, WAIT_SECONDS);
+            }
+        });
+    }
+
+    @Test
     public void testSyncReplicaOnceAppliesWhatTheIndexNames() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String p = newDir("sync-primary");
@@ -1699,6 +1816,16 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
             return true;
         } catch (PoolClosedException e) {
             return false;
+        }
+    }
+
+    // the first transaction of a sequencer log that no flush to the device covered, as its header notes it
+    private static long unsyncedFrom(java.nio.file.Path txnLog) {
+        try {
+            return ByteBuffer.wrap(Files.readAllBytes(txnLog)).order(ByteOrder.LITTLE_ENDIAN)
+                    .getLong((int) TableTransactionLogV1.UNSYNCED_FROM_TXN_OFFSET_64);
+        } catch (IOException e) {
+            throw new AssertionError(e);
         }
     }
 

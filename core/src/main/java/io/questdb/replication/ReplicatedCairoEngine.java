@@ -342,6 +342,16 @@ public class ReplicatedCairoEngine extends CairoEngine {
     }
 
     /**
+     * A replicated table stays a WAL table: its conversion would delete the sequencer and the WAL that
+     * the object store continues from, with whatever was not uploaded yet, and leave the replicas with
+     * a copy that nothing updates. To make such a table non-WAL, drop it and create it again.
+     */
+    @Override
+    public boolean isConversionToNonWalAllowed(TableToken tableToken) {
+        return !ReplicationWalDirectoryPolicy.isReplicated(tableToken, getConfiguration().getSystemTableNamePrefix());
+    }
+
+    /**
      * True when this boot minted the database id: the node started without one, so it may still take
      * the id of the object store it joins.
      */

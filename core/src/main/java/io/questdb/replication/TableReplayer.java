@@ -25,8 +25,12 @@
 
 package io.questdb.replication;
 
+import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TxReader;
+import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
@@ -39,9 +43,11 @@ import io.questdb.replication.codec.SegmentDelta;
 import io.questdb.replication.codec.TableCreateManifest;
 import io.questdb.replication.codec.TxnPart;
 import io.questdb.replication.codec.TxnRecord;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongLongHashMap;
 import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -268,7 +274,10 @@ public class TableReplayer {
                 final NativeBuffer buf = worker.getBuffer();
                 final String key = StoreKeys.create(tableKey);
                 if (!worker.getIo().get(key, buf)) {
-                    throw ReplicationException.missing("table create manifest is missing from the object store [key=" + key + ']');
+                    // A table that existed before replication, or was converted from a non-WAL table, has
+                    // no manifest: it held data that no transaction in the store carries.
+                    throw ReplicationException.missing("table create manifest is missing from the object store [key=" + key
+                            + "]; a table that held data before it was replicated has none, bootstrap this node from a checkpoint copy");
                 }
                 final TableCreateManifest manifest;
                 try {
@@ -291,7 +300,10 @@ public class TableReplayer {
             prefixCheckedTxn = common;
         }
         if (!isTailRepaired) {
-            repairUnappliedTail(engine, entry, worker, pins, common);
+            if (!repairUnappliedTail(engine, entry, worker, pins, common)) {
+                // what the table applied is not known yet: nothing new goes in before the repair
+                return 0;
+            }
             isTailRepaired = true;
         }
         if (local < entry.getFirstTxn() - 1) {
@@ -361,8 +373,14 @@ public class TableReplayer {
      * disk; the apply job would fail on them and suspend the table. The store holds all of it, so
      * nothing local has to be intact. Runs once per table after a start, before anything new is
      * replayed; what the table already applied is left alone, and so is what the store no longer holds.
+     * <p>
+     * The sequencer's tracker learns what the table applied from the WAL jobs, some time after the
+     * start; until then the table's own {@code _txn} file says it. Reading the unset tracker as
+     * "nothing applied" would write again, under the apply job, every transaction the store retains.
+     *
+     * @return false when the applied transaction cannot be told yet; the caller tries again
      */
-    private void repairUnappliedTail(
+    private boolean repairUnappliedTail(
             ReplicatedCairoEngine engine,
             IndexTable entry,
             ReplicationWorker worker,
@@ -370,10 +388,13 @@ public class TableReplayer {
             long common
     ) {
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
-        final long appliedTxn = tracker.getWriterTxn();
-        final long from = Math.max(Math.max(appliedTxn, 0) + 1, entry.getFirstTxn());
+        final long appliedTxn = tracker.isInitialised() ? tracker.getWriterTxn() : readAppliedTxn(engine);
+        if (appliedTxn < 0) {
+            return false;
+        }
+        final long from = Math.max(appliedTxn + 1, entry.getFirstTxn());
         if (from > common) {
-            return;
+            return true;
         }
         final WalLocker walLocker = engine.getWalLocker();
         long repaired = 0;
@@ -402,6 +423,22 @@ public class TableReplayer {
             LOG.info().$("rewrote the WAL data of unapplied transactions from the object store [table=").$(token)
                     .$(", from=").$(from).$(", to=").$(common).I$();
             engine.notifyWalTxnCommitted(token);
+        }
+        return true;
+    }
+
+    // the sequencer transaction the table's _txn file names as applied, or -1 when the file is not there
+    private long readAppliedTxn(ReplicatedCairoEngine engine) {
+        final CairoConfiguration configuration = engine.getConfiguration();
+        final FilesFacade ff = configuration.getFilesFacade();
+        try (TableMetadata metadata = engine.getTableMetadata(token); Path path = new Path(); TxReader txReader = new TxReader(ff)) {
+            path.of(configuration.getDbRoot()).concat(token).concat(TableUtils.TXN_FILE_NAME);
+            if (!ff.exists(path.$())) {
+                return -1;
+            }
+            txReader.ofRO(path.$(), metadata.getTimestampType(), metadata.getPartitionBy());
+            TableUtils.safeReadTxn(txReader, configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+            return txReader.getSeqTxn();
         }
     }
 

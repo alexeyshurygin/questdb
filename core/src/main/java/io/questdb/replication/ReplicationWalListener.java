@@ -90,8 +90,10 @@ public class ReplicationWalListener implements WalListener {
     }
 
     /**
-     * Nothing to upload: a failed apply suspends the table on this node only, and the transactions it
-     * could not apply are already in the sequencer, where the commit callbacks reported them.
+     * Nothing to do here: a failed apply suspends the table on this node only, and the transactions it
+     * could not apply are already in the sequencer. The commit callbacks reported the data transactions
+     * among them. The sequencer reports no structural change or rename of a suspended table, so the
+     * replication service looks for those itself, with every keepalive.
      */
     @Override
     public void tableSuspendedOnApplyFailure(TableToken tableToken, ErrorTag errorTag, CharSequence errorMessage) {

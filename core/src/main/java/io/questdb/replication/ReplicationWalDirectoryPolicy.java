@@ -54,6 +54,13 @@ import org.jetbrains.annotations.Nullable;
  * table is a system table.
  */
 public class ReplicationWalDirectoryPolicy implements WalDirectoryPolicy, QuietCloseable {
+    /**
+     * Marks, next to {@value #UPLOAD_PENDING_MARKER}, the sequencer directory of a table that held data
+     * before its first replicated transaction: one that existed before replication, or that was
+     * converted from a non-WAL table. The object store cannot build such a table, so it gets no create
+     * manifest, and a replica needs a checkpoint copy of it.
+     */
+    public static final String PREEXISTING_MARKER = "upload.preexisting";
     public static final String UPLOAD_PENDING_MARKER = "upload.pending";
     private final FilesFacade ff;
     private final Path markerPath = new Path();
@@ -124,11 +131,11 @@ public class ReplicationWalDirectoryPolicy implements WalDirectoryPolicy, QuietC
         }
         synchronized (markerPath) {
             try {
-                final long fd = ff.openRW(markerOf(dirPath), 0);
-                if (fd < 0) {
-                    throw CairoException.critical(ff.errno()).put("could not create upload marker [path=").put(markerPath).put(']');
+                if (isSequencerOfConvertedTable(dirPath)) {
+                    // before the pending marker: whoever finds that one alone takes the table for a new one
+                    createMarker(dirPath, PREEXISTING_MARKER);
                 }
-                ff.close(fd);
+                createMarker(dirPath, UPLOAD_PENDING_MARKER);
             } finally {
                 releaseMarkerPath();
             }
@@ -163,6 +170,23 @@ public class ReplicationWalDirectoryPolicy implements WalDirectoryPolicy, QuietC
         }
         final String tableDir = parentName(seqDirPath);
         return tableDir != null && primaryPins.isSeqPartPinned(tableDir, partId);
+    }
+
+    /**
+     * Marks the sequencer directory of a table that existed before replication; see
+     * {@link #PREEXISTING_MARKER}.
+     */
+    public void markPreexisting(Path seqDirPath) {
+        if (primaryPins == null) {
+            return;
+        }
+        synchronized (markerPath) {
+            try {
+                createMarker(seqDirPath, PREEXISTING_MARKER);
+            } finally {
+                releaseMarkerPath();
+            }
+        }
     }
 
     /**
@@ -237,13 +261,51 @@ public class ReplicationWalDirectoryPolicy implements WalDirectoryPolicy, QuietC
         }
     }
 
-    // the marker file of a directory, in markerPath; the caller holds its lock
-    private LPSZ markerOf(Path dirPath) {
+    // the caller holds the lock of markerPath
+    private void createMarker(Path dirPath, String marker) {
+        final long fd = ff.openRW(fileOf(dirPath, marker), 0);
+        if (fd < 0) {
+            throw CairoException.critical(ff.errno()).put("could not create upload marker [path=").put(markerPath).put(']');
+        }
+        ff.close(fd);
+    }
+
+    // a file of a directory, in markerPath; the caller holds its lock
+    private LPSZ fileOf(Path dirPath, String name) {
         markerPath.of(dirPath);
         if (markerPath.size() > 0 && markerPath.byteAt(markerPath.size() - 1) != '/') {
             markerPath.slash();
         }
-        return markerPath.put(UPLOAD_PENDING_MARKER).$();
+        return markerPath.put(name).$();
+    }
+
+    /**
+     * True for the new sequencer directory of a table that a start is converting from non-WAL: the
+     * converter registers the table with a sequencer while the table's {@code _convert} file is still
+     * there. The table keeps the rows it held, which no transaction of the new sequencer carries. The
+     * caller holds the lock of markerPath.
+     */
+    private boolean isSequencerOfConvertedTable(Path dirPath) {
+        int end = dirPath.size();
+        while (end > 0 && dirPath.byteAt(end - 1) == '/') {
+            end--;
+        }
+        final int nameLen = WalUtils.SEQ_DIR.length();
+        if (end <= nameLen || dirPath.byteAt(end - nameLen - 1) != '/') {
+            return false;
+        }
+        for (int i = 0; i < nameLen; i++) {
+            if (dirPath.byteAt(end - nameLen + i) != WalUtils.SEQ_DIR.charAt(i)) {
+                return false;
+            }
+        }
+        markerPath.of(dirPath).trimTo(end - nameLen).put(WalUtils.CONVERT_FILE_NAME);
+        return ff.exists(markerPath.$());
+    }
+
+    // the marker file of a directory, in markerPath; the caller holds its lock
+    private LPSZ markerOf(Path dirPath) {
+        return fileOf(dirPath, UPLOAD_PENDING_MARKER);
     }
 
     private void releaseMarkerPath() {
