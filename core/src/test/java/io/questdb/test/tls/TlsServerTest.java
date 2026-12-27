@@ -62,6 +62,8 @@ import java.util.ArrayList;
  */
 public class TlsServerTest extends AbstractBootstrapTest {
     private static final long AWAIT_NANOS = 30_000_000_000L;
+    private static final String CROSS_ORIGIN_REJECTED = "cross-origin browser request rejected: Origin does not match Host and is not listed in http.browser.allowed.origins";
+    private static final String QWP_CROSS_ORIGIN_REJECTED = "Origin is not same-origin with Host on QWP WebSocket";
     private static String certPath;
     private static int httpMinPort;
     private static int httpPort;
@@ -218,6 +220,101 @@ public class TlsServerTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testBrowserOriginOverNativeTlsIsSecure() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        final var https = "https://localhost:" + httpPort;
+        final var http = "http://localhost:" + httpPort;
+        assertMemoryLeak(() -> {
+            // The server decides whether a browser's Origin is the origin of Host by the scheme the
+            // connection has: https over TLS, http otherwise. A connection that the server's own TLS
+            // socket encrypts counts as secure, without browser.tls.termination.enabled.
+            try (TestServerMain ignored = startTlsServer()) {
+                var response = browserRequest(true, "/exec?query=SELECT%2042", https, false);
+                TestUtils.assertContains(response, "HTTP/1.1 200 ");
+                TestUtils.assertContains(response, "\"dataset\":[[42]]");
+                // the http origin of the same host is another origin for a TLS connection
+                response = browserRequest(true, "/exec?query=SELECT%2042", http, false);
+                TestUtils.assertContains(response, "HTTP/1.1 403 ");
+                TestUtils.assertContains(response, CROSS_ORIGIN_REJECTED);
+                Assert.assertFalse(response, response.contains("dataset"));
+                // QWP ingress and egress, the WebSocket endpoints
+                for (String path : new String[]{"/write/v4", "/read/v1"}) {
+                    TestUtils.assertContains(browserRequest(true, path, https, true), "HTTP/1.1 101 Switching Protocols");
+                    response = browserRequest(true, path, http, true);
+                    TestUtils.assertContains(response, "HTTP/1.1 400 ");
+                    TestUtils.assertContains(response, QWP_CROSS_ORIGIN_REJECTED);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBrowserOriginOverPlaintextIsNotSecure() throws Exception {
+        final var https = "https://localhost:" + httpPort;
+        final var http = "http://localhost:" + httpPort;
+        // the same server without TLS on its listeners
+        writeConfiguration("tls.enabled=false", "shared.network.worker.count=1");
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startTlsServer()) {
+                var response = browserRequest(false, "/exec?query=SELECT%2042", http, false);
+                TestUtils.assertContains(response, "HTTP/1.1 200 ");
+                TestUtils.assertContains(response, "\"dataset\":[[42]]");
+                // an https page cannot have come over this connection, unless a proxy terminates TLS
+                response = browserRequest(false, "/exec?query=SELECT%2042", https, false);
+                TestUtils.assertContains(response, "HTTP/1.1 403 ");
+                TestUtils.assertContains(
+                        response,
+                        "cross-origin browser request rejected: Origin is the https origin of Host, but the connection is "
+                                + "plaintext; behind a TLS-terminating proxy, set browser.tls.termination.enabled=true"
+                );
+                Assert.assertFalse(response, response.contains("dataset"));
+                for (String path : new String[]{"/write/v4", "/read/v1"}) {
+                    TestUtils.assertContains(browserRequest(false, path, http, true), "HTTP/1.1 101 Switching Protocols");
+                    response = browserRequest(false, path, https, true);
+                    TestUtils.assertContains(response, "HTTP/1.1 400 ");
+                    TestUtils.assertContains(response, QWP_CROSS_ORIGIN_REJECTED);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlaintextListenerOfTlsServerIsNotSecure() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        // TLS on PGWire and ILP only: the HTTP listener of this server stays plaintext, and the TLS
+        // of the other listeners does not make its connections secure
+        writeConfiguration(
+                "tls.enabled=true",
+                "tls.cert.path=" + certPath,
+                "tls.private.key.path=" + keyPath,
+                "http.tls.enabled=false",
+                "http.min.tls.enabled=false",
+                "shared.network.worker.count=1"
+        );
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startTlsServer()) {
+                TestUtils.assertContains(
+                        browserRequest(false, "/exec?query=SELECT%2042", "http://localhost:" + httpPort, false),
+                        "\"dataset\":[[42]]"
+                );
+                final var response = browserRequest(false, "/exec?query=SELECT%2042", "https://localhost:" + httpPort, false);
+                TestUtils.assertContains(response, "HTTP/1.1 403 ");
+                Assert.assertFalse(response, response.contains("dataset"));
+                TestUtils.assertContains(
+                        browserRequest(false, "/write/v4", "https://localhost:" + httpPort, true),
+                        QWP_CROSS_ORIGIN_REJECTED
+                );
+                // PGWire of the same server does speak TLS
+                try (Connection connection = tlsPgConnection(); Statement statement = connection.createStatement();
+                     ResultSet rs = statement.executeQuery("SELECT 42")) {
+                    Assert.assertTrue(rs.next());
+                    Assert.assertEquals(42, rs.getInt(1));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testQwpBrowserOriginOverNativeTls() throws Exception {
         Assume.assumeTrue("openssl not available", opensslAvailable);
         assertMemoryLeak(() -> {
@@ -345,6 +442,58 @@ public class TlsServerTest extends AbstractBootstrapTest {
             Thread.sleep(50);
         }
         Assert.fail("expected " + expected + " rows in " + table + ", got " + count);
+    }
+
+    /**
+     * Sends one request the way a browser page of {@code origin} does, with Host set to the server's
+     * own localhost name, over TLS or in plaintext, and returns the response: its head, and its body
+     * unless the server switched protocols.
+     */
+    private static String browserRequest(boolean isTls, String pathAndQuery, String origin, boolean isUpgrade) throws Exception {
+        try (var socket = isTls
+                ? trustAllContext().getSocketFactory().createSocket("127.0.0.1", httpPort)
+                : new java.net.Socket("127.0.0.1", httpPort)) {
+            socket.setSoTimeout(10_000);
+            final var request = "GET " + pathAndQuery + " HTTP/1.1\r\n"
+                    + "Host: localhost:" + httpPort + "\r\n"
+                    + (isUpgrade
+                    ? "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==\r\n"
+                    : "Connection: close\r\n")
+                    + "Origin: " + origin + "\r\n"
+                    + "\r\n";
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            final var response = new java.io.ByteArrayOutputStream();
+            final InputStream in = socket.getInputStream();
+            try {
+                for (int b = in.read(); b >= 0; b = in.read()) {
+                    response.write(b);
+                    final var text = response.toString(StandardCharsets.UTF_8);
+                    final int headEnd = text.indexOf("\r\n\r\n");
+                    if (headEnd < 0) {
+                        continue;
+                    }
+                    if (text.startsWith("HTTP/1.1 101 ")) {
+                        break;
+                    }
+                    final var head = text.substring(0, headEnd).toLowerCase();
+                    final int lengthAt = head.indexOf("content-length:");
+                    if (lengthAt >= 0) {
+                        final int lineEnd = head.indexOf("\r\n", lengthAt);
+                        final int length = Integer.parseInt(head.substring(lengthAt + 15, lineEnd < 0 ? head.length() : lineEnd).trim());
+                        if (text.getBytes(StandardCharsets.UTF_8).length >= headEnd + 4 + length) {
+                            break;
+                        }
+                    } else if (text.endsWith("\r\n0\r\n\r\n")) {
+                        // the last chunk
+                        break;
+                    }
+                }
+            } catch (javax.net.ssl.SSLException | java.net.SocketException e) {
+                // the server closed the connection without a TLS close_notify: the response is complete
+            }
+            return response.toString(StandardCharsets.UTF_8);
+        }
     }
 
     private static int freePort() {
