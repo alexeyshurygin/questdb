@@ -23,7 +23,8 @@ pick_free_port() {
 }
 HTTPS_PORT="${HTTPS_PORT:-$(pick_free_port)}"
 PG_PORT="${PG_PORT:-$(pick_free_port)}"
-for port in "$HTTPS_PORT" "$PG_PORT"; do
+HOSTS_PORT="${HOSTS_PORT:-$(pick_free_port)}"
+for port in "$HTTPS_PORT" "$PG_PORT" "$HOSTS_PORT"; do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
         echo "port $port is already in use on 127.0.0.1; refusing to run" >&2
         exit 2
@@ -31,7 +32,7 @@ for port in "$HTTPS_PORT" "$PG_PORT"; do
 done
 
 cleanup() {
-    docker rm -f "$CONTAINER_NAME" "$CONTAINER_NAME-bad" 2>/dev/null || true
+    docker rm -f "$CONTAINER_NAME" "$CONTAINER_NAME-bad" "$CONTAINER_NAME-hosts" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -227,6 +228,43 @@ if [ "$EXIT_CODE" = "55" ] && echo "$LOGS" | grep -q "TLS file does not exist \[
     PASS=$((PASS + 1))
 else
     echo "FAIL: exit=$EXIT_CODE logs: $(echo "$LOGS" | tail -5)"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 14: without HTTP authentication, a DNS name in the Host header is refused until it is allowed
+echo -n "Test 14: FQDN Host refused without http.allowed.hosts... "
+RESULT=$(curl -sk -i --max-time 10 --resolve "questdb.example.com:$HTTPS_PORT:127.0.0.1" \
+    "https://questdb.example.com:$HTTPS_PORT/exec?query=SELECT+42+as+val" 2>&1 || true)
+if echo "$RESULT" | grep -q "^HTTP/1.1 403" && echo "$RESULT" | grep -q "host name rejected" \
+    && ! echo "$RESULT" | grep -q dataset; then
+    echo "PASS"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: $RESULT"
+    FAIL=$((FAIL + 1))
+fi
+
+# Test 15: http.allowed.hosts admits the DNS name of the certificate
+echo -n "Test 15: FQDN Host served with http.allowed.hosts... "
+docker run -d --name "$CONTAINER_NAME-hosts" \
+    -p "127.0.0.1:$HOSTS_PORT:9000" \
+    -e QDB_HTTP_ALLOWED_HOSTS=questdb.example.com "$IMAGE" >/dev/null
+RESULT=""
+for _ in $(seq 1 60); do
+    RESULT=$(curl -sk --max-time 2 --resolve "questdb.example.com:$HOSTS_PORT:127.0.0.1" \
+        "https://questdb.example.com:$HOSTS_PORT/exec?query=SELECT+42+as+val" 2>&1 || true)
+    if [ -n "$RESULT" ]; then
+        break
+    fi
+    sleep 1
+done
+OTHER=$(curl -sk --max-time 10 --resolve "other.example.com:$HOSTS_PORT:127.0.0.1" \
+    "https://other.example.com:$HOSTS_PORT/exec?query=SELECT+42+as+val" 2>&1 || true)
+if echo "$RESULT" | grep -q '"dataset":\[\[42\]\]' && echo "$OTHER" | grep -q "host name rejected"; then
+    echo "PASS"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: allowed: $RESULT other: $OTHER"
     FAIL=$((FAIL + 1))
 fi
 

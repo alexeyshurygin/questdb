@@ -349,7 +349,6 @@ io.questdb.test.cairo.lv.LiveViewBaseDdlTest	5.406
 io.questdb.test.cairo.lv.LiveViewBaseReplaceRangeTest	2.074
 io.questdb.test.cairo.lv.LiveViewCheckpointAcceptanceTest	40.525
 io.questdb.test.cairo.lv.LiveViewCheckpointAnchorPlanTest	1.860
-io.questdb.test.cairo.lv.LiveViewCheckpointAnchorRootTest	0.018
 io.questdb.test.cairo.lv.LiveViewCheckpointBoundaryFixtureTest	40.104
 io.questdb.test.cairo.lv.LiveViewCheckpointCompactionTest	12.662
 io.questdb.test.cairo.lv.LiveViewCheckpointContractsTest	0.002
@@ -1422,7 +1421,6 @@ io.questdb.test.griffin.engine.functions.columns.VarcharColumnTest	0.001
 io.questdb.test.griffin.engine.functions.conditional.CaseCommonTest	0.005
 io.questdb.test.griffin.engine.functions.conditional.CaseFunctionFactoryTest	0.998
 io.questdb.test.griffin.engine.functions.conditional.CoalesceFunctionFactoryTest	0.868
-io.questdb.test.griffin.engine.functions.conditional.NullCaseFunctionTest	0.027
 io.questdb.test.griffin.engine.functions.conditional.NullIfFunctionFactoryTest	0.350
 io.questdb.test.griffin.engine.functions.conditional.SwitchFunctionFactoryTest	1.387
 io.questdb.test.griffin.engine.functions.constants.BooleanConstantTest	0.002

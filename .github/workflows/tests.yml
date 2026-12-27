@@ -145,8 +145,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: CI script unit test
         run: python3 ci/test_configure_hetzner_apt_mirrors.py
+      - name: Unterminated log statement check tests
+        run: python3 ci/test_find_unterminated_logs.py
       - name: Unterminated log statements
         run: python3 find_unterminated_logs.py core/src --exclude=LogParanoiaTest.java
+      # fails when a generated skill or agent file in .claude/, .codex/ or .pi/ was edited by hand
+      - name: Generated agent skills
+        run: python3 ci/skills/render.py --check
       - name: PR title checker tests
         run: cd ci/validate-pr-title && node validate.test.js && node check.test.js
 

@@ -6,7 +6,7 @@ kernel, filesystem and JDK code paths.
 
 ```bash
 ci/docker-test/run-tests.sh                        # Java and Rust suites at HEAD
-ci/docker-test/run-tests.sh --ref 10.4.0           # any committed revision
+ci/docker-test/run-tests.sh --ref main             # any committed revision of the fork
 ci/docker-test/run-tests.sh --e2e                  # also the TLS and replication Docker suites
 ci/docker-test/run-tests.sh --no-rust --tests 'TlsServerTest,ReplicationDataTest#testRollover*'
 ```
@@ -34,7 +34,7 @@ Before it starts, the runner reads Docker's CPUs and memory and what the running
 free (4 GiB or 10% of Docker's memory, whichever is more; `--reserve`). It then runs as many containers at a time as
 both the free memory and the free CPUs allow:
 
-- each container has a hard memory limit (`--mem-per-job`, default 6g) and no swap, so a job that needs more is
+- each container has a hard memory limit (`--mem-per-job`, default 12g) and no swap, so a job that needs more is
   killed and reported instead of pushing the machine into swap;
 - the test JVM's heap is a share of that limit (`--heap-percent`, default 40), leaving the rest for QuestDB's native
   memory, the JIT and Maven;

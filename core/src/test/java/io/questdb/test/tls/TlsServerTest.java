@@ -116,6 +116,50 @@ public class TlsServerTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testHttpsHostNameCheck() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        final var rejected = "host name rejected: without authentication, the server serves only IP addresses, "
+                + "single-label names, special-use domains such as localhost, and the names listed in http.allowed.hosts";
+        assertMemoryLeak(() -> {
+            // TLS does not exempt a request from the host name check: without HTTP authentication, the DNS
+            // name of the certificate is refused until http.allowed.hosts lists it
+            try (TestServerMain ignored = startTlsServer()) {
+                final var response = httpsGetWithHost("questdb.example.com:" + httpPort, "/exec?query=SELECT%2042");
+                TestUtils.assertContains(response, "HTTP/1.1 403 ");
+                TestUtils.assertContains(response, rejected);
+                Assert.assertFalse(response, response.contains("dataset"));
+                // names an attacker cannot point at the server in public DNS need no setting
+                for (String host : new String[]{"127.0.0.1:" + httpPort, "localhost", "questdb", "questdb.internal"}) {
+                    final var served = httpsGetWithHost(host, "/exec?query=SELECT%2042");
+                    TestUtils.assertContains(served, "HTTP/1.1 200 ");
+                    TestUtils.assertContains(served, "\"dataset\":[[42]]");
+                }
+            }
+            writeConfiguration(
+                    "tls.enabled=true",
+                    "tls.cert.path=" + certPath,
+                    "tls.private.key.path=" + keyPath,
+                    "shared.network.worker.count=1",
+                    PropertyKey.HTTP_ALLOWED_HOSTS.getPropertyPath() + "=questdb.example.com,.corp.example.com"
+            );
+            try (TestServerMain ignored = startTlsServer()) {
+                for (String host : new String[]{"questdb.example.com:" + httpPort, "QuestDB.Example.com", "db1.corp.example.com"}) {
+                    final var served = httpsGetWithHost(host, "/exec?query=SELECT%2042");
+                    TestUtils.assertContains(served, "HTTP/1.1 200 ");
+                    TestUtils.assertContains(served, "\"dataset\":[[42]]");
+                }
+                // a name that is not listed stays refused
+                for (String host : new String[]{"other.example.com", "questdb.example.com.evil.org"}) {
+                    final var response = httpsGetWithHost(host, "/exec?query=SELECT%2042");
+                    TestUtils.assertContains(response, "HTTP/1.1 403 ");
+                    TestUtils.assertContains(response, rejected);
+                    Assert.assertFalse(response, response.contains("dataset"));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testHttpsQuery() throws Exception {
         Assume.assumeTrue("openssl not available", opensslAvailable);
         assertMemoryLeak(() -> {
@@ -323,6 +367,36 @@ public class TlsServerTest extends AbstractBootstrapTest {
             }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    /**
+     * Sends one GET with the given Host header over TLS and returns the response, headers included.
+     */
+    private static String httpsGetWithHost(String host, String pathAndQuery) throws Exception {
+        try (var socket = (javax.net.ssl.SSLSocket) trustAllContext().getSocketFactory().createSocket("127.0.0.1", httpPort)) {
+            socket.setSoTimeout(10_000);
+            final var request = "GET " + pathAndQuery + " HTTP/1.1\r\n"
+                    + "Host: " + host + "\r\n"
+                    + "Connection: close\r\n"
+                    + "\r\n";
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            final var response = new java.io.ByteArrayOutputStream();
+            final InputStream in = socket.getInputStream();
+            final var buf = new byte[4096];
+            try {
+                for (int n = in.read(buf); n >= 0; n = in.read(buf)) {
+                    response.write(buf, 0, n);
+                    // the last chunk ends the response of a server that keeps the connection open
+                    if (response.toString(StandardCharsets.UTF_8).endsWith("\r\n0\r\n\r\n")) {
+                        break;
+                    }
+                }
+            } catch (javax.net.ssl.SSLException | java.net.SocketException e) {
+                // the server closed the connection without a TLS close_notify: the response is complete
+            }
+            return response.toString(StandardCharsets.UTF_8);
         }
     }
 

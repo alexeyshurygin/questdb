@@ -65,6 +65,35 @@ When a per-protocol property is not set, the global value is used as fallback.
 Setting `pg.tls.enabled=false` while `tls.enabled=true` disables TLS for
 PostgreSQL wire protocol only.
 
+## Host names over HTTPS
+
+Since QuestDB 10.4.0, an HTTP server without authentication answers only
+requests whose `Host` header an attacker cannot point at it in public DNS: IP
+addresses, single-label names (`localhost`, a Docker service name) and names
+under `.localhost`, `.local`, `.internal`, `.home.arpa` and `.test`. TLS does
+not exempt a connection from this check. A TLS server is usually reached by the
+DNS name in its certificate, so without `http.user`/`http.password` every
+request to `https://questdb.example.com:9000` (REST, ILP over HTTP, QWP, the
+web console) gets:
+
+```
+HTTP/1.1 403 Forbidden
+host name rejected: without authentication, the server serves only IP addresses, single-label names, special-use domains such as localhost, and the names listed in http.allowed.hosts
+```
+
+List the names clients use in `http.allowed.hosts` (environment:
+`QDB_HTTP_ALLOWED_HOSTS`), without a port:
+
+```ini
+# one name, and a domain with all its subdomains
+http.allowed.hosts=questdb.example.com,.corp.example.com
+```
+
+`*` allows any name and turns the check off. The setting applies to both the
+HTTP and the HTTP-min server and reloads with `reload_config()`. PGWire and ILP
+over TCP have no such check. See `http.allowed.hosts` in the stock
+`server.conf` for reverse-proxy advice.
+
 ## PEM File Requirements
 
 - **Certificate**: X.509 format, PEM-encoded. Certificate chains are supported
