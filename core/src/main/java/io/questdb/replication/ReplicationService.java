@@ -1183,7 +1183,10 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         final int commitMode = engine.getResolvedCommitMode();
         if (commitMode == CommitMode.ADAPTIVE || commitMode == CommitMode.SYNC) {
             final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(u.getToken());
-            if (tracker != null) {
+            // A dropped table has no frontier to wait for. The drop flushed the log, its record is the
+            // last one, and no writer flushes the table again; an apply still running when the drop
+            // landed can publish a save point afterwards and leave the frontier below the drop for good.
+            if (tracker != null && !tracker.isDropped()) {
                 final long durable = tracker.getLocalDurableSeqTxn();
                 if (durable >= 0 && durable < last && durable >= u.getPendingTxn()) {
                     return durable;

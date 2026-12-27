@@ -36,6 +36,7 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.pool.ex.PoolClosedException;
 import io.questdb.cairo.wal.QdbrWalLocker;
 import io.questdb.cairo.wal.WalUtils;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.replication.IndexClient;
 import io.questdb.replication.ReplicatedCairoEngine;
@@ -322,6 +323,60 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
                 // the store never listed the table, so startup gave its drop no uploader: the purge job may
                 // remove it
                 Assert.assertFalse(node.service.isSeqPartPinned(tableDir, 0));
+            }
+        });
+    }
+
+    @Test
+    public void testDroppedTableWithAStaleDurableFrontierStillUploadsItsDrop() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("stale-frontier");
+            final MemoryObjectStore memory = new MemoryObjectStore();
+            final AtomicBoolean isArmed = new AtomicBoolean();
+            final CountDownLatch blocked = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final FaultyObjectStore store = new FaultyObjectStore(memory, new FaultyObjectStore.Hook() {
+                @Override
+                public void before(String op, String key) {
+                    // holds the coordinator in an index write while the test drops the table
+                    if (op.equals("put") && key.equals(IndexClient.INDEX_KEY) && isThread(COORDINATOR_THREAD) && isArmed.compareAndSet(true, false)) {
+                        blocked.countDown();
+                        holdRequest(release);
+                    }
+                }
+            });
+            // the adaptive commit mode: a primary uploads only what is durable locally
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                final TableToken token = node.engine.verifyTableName("t");
+                awaitUploaded(node, "t", 1);
+                try {
+                    isArmed.set(true);
+                    await(blocked);
+                    node.engine.execute("DROP TABLE t");
+                    // The drop reset the table's durable frontier. A WAL apply that was running when the drop
+                    // landed publishes its save point afterwards, which puts the frontier back below the drop
+                    // record; no writer moves it again.
+                    final SeqTxnTracker tracker = node.engine.getTableSequencerAPI().getTxnTrackerIfExists(token);
+                    Assert.assertNotNull(tracker);
+                    Assert.assertTrue(tracker.isDropped());
+                    Assert.assertEquals(-1, tracker.getLocalDurableSeqTxn());
+                    tracker.setLocalDurableSeqTxn(1);
+                    Assert.assertEquals(1, tracker.getLocalDurableSeqTxn());
+                } finally {
+                    release.countDown();
+                }
+                // the drop, transaction 2, goes up although the frontier stays at 1
+                TestUtils.assertEventually(() -> {
+                    final IndexTable entry = entry(readIndex(memory), "t");
+                    Assert.assertTrue(entry.isDropped());
+                    Assert.assertEquals(2, entry.getLastTxn());
+                }, WAIT_SECONDS);
+                Assert.assertEquals(EngineRole.PRIMARY, node.engine.getRole());
             }
         });
     }
