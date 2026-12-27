@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag (e.g. 10.2.0-tls)"
+        description: "Image tag (e.g. 10.4.0-tls)"
         required: true
-        default: "10.2.0-tls"
+        default: "10.4.0-tls"
   push:
     tags:
       - "*-tls"

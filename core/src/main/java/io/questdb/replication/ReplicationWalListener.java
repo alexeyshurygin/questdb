@@ -25,6 +25,7 @@
 
 package io.questdb.replication;
 
+import io.questdb.cairo.ErrorTag;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.wal.WalListener;
 import org.jetbrains.annotations.NotNull;
@@ -86,6 +87,14 @@ public class ReplicationWalListener implements WalListener {
         if (isReplicated(tableToken)) {
             sink.onCommit(tableToken, txn, true);
         }
+    }
+
+    /**
+     * Nothing to upload: a failed apply suspends the table on this node only, and the transactions it
+     * could not apply are already in the sequencer, where the commit callbacks reported them.
+     */
+    @Override
+    public void tableSuspendedOnApplyFailure(TableToken tableToken, ErrorTag errorTag, CharSequence errorMessage) {
     }
 
     @Override

@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CheckpointListener;
+import io.questdb.cairo.CreateTableResult;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableStructure;
 import io.questdb.cairo.TableToken;
@@ -36,7 +37,6 @@ import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.file.BlockFileWriter;
-import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewStateStore;
 import io.questdb.cairo.mv.NoOpMatViewStateStore;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -143,7 +143,7 @@ public class ReplicatedCairoEngine extends CairoEngine {
      * nothing a client asks for.
      */
     @Override
-    public @NotNull MatViewDefinition createMatView(
+    public @NotNull CreateTableResult createMatView(
             SecurityContext securityContext,
             MemoryMARW mem,
             BlockFileWriter blockFileWriter,
@@ -164,7 +164,7 @@ public class ReplicatedCairoEngine extends CairoEngine {
      * system tables and the temporary tables that query exports materialize.
      */
     @Override
-    public @NotNull TableToken createTable(
+    public @NotNull CreateTableResult createTable(
             SecurityContext securityContext,
             MemoryMARW mem,
             Path path,
@@ -187,7 +187,7 @@ public class ReplicatedCairoEngine extends CairoEngine {
      * Refuses views while read-only, as every other DDL.
      */
     @Override
-    public @NotNull ViewDefinition createView(
+    public @NotNull CreateTableResult createView(
             SecurityContext securityContext,
             MemoryMARW mem,
             BlockFileWriter blockFileWriter,

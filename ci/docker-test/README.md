@@ -6,7 +6,7 @@ kernel, filesystem and JDK code paths.
 
 ```bash
 ci/docker-test/run-tests.sh                        # Java and Rust suites at HEAD
-ci/docker-test/run-tests.sh --ref ssl_10.2.0       # any committed revision
+ci/docker-test/run-tests.sh --ref 10.4.0           # any committed revision
 ci/docker-test/run-tests.sh --e2e                  # also the TLS and replication Docker suites
 ci/docker-test/run-tests.sh --no-rust --tests 'TlsServerTest,ReplicationDataTest#testRollover*'
 ```

@@ -1270,11 +1270,6 @@ public class ServerMain implements Closeable {
     }
 
     /**
-     * FactoryProvider is already built in the ServerMain constructor at line :93.
-     * This envelope performs a no-op state transition (INIT -> STARTING -> READY)
-     * and has no hard deps.
-     */
-    /**
      * Starts replication once the engine is loaded: a replica begins following the object store, a
      * primary catches up and takes the ownership lease before its engine accepts writes. Stopping it
      * drains a primary's uploads and releases the lease. A replication thread the stop gives up on may
@@ -1317,6 +1312,11 @@ public class ServerMain implements Closeable {
         }
     }
 
+    /**
+     * FactoryProvider is already built in the ServerMain constructor at line :93.
+     * This envelope performs a no-op state transition (INIT -> STARTING -> READY)
+     * and has no hard deps.
+     */
     private static final class FactoryProviderEnvelope implements Component {
         private final ObjList<String> empty = new ObjList<>();
 
