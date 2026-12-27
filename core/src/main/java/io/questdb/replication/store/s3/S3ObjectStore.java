@@ -442,8 +442,10 @@ public class S3ObjectStore implements ObjectStore {
         return value.substring(lo, hi);
     }
 
-    // The HttpRequest timeout covers the wait for the response headers and normally fires first;
-    // this deadline, a little later, also bounds the response body.
+    // This deadline is the only one that bounds a request: it covers the response headers and the
+    // body, and grows once the headers announce a body that needs more time. The HttpRequest
+    // carries no timeout of its own, because from JDK 26 on that timeout also covers the body
+    // and cannot grow, so it would cut off every large download at the base timeout.
     private HttpResponse<ByteSink> await(CompletableFuture<HttpResponse<ByteSink>> future, Exchange exchange, long timeoutMillis) {
         final long start = System.nanoTime();
         long timeout = timeoutMillis;
@@ -464,9 +466,13 @@ public class S3ObjectStore implements ObjectStore {
             }
         } catch (ExecutionException e) {
             final Throwable cause = e.getCause();
-            if (cause instanceof ObjectStoreException ose) {
-                throw ose;
+            // JDK 26 and later wrap the failure of a body subscriber in an IOException
+            for (Throwable t = cause; t != null; t = t.getCause()) {
+                if (t instanceof ObjectStoreException ose) {
+                    throw ose;
+                }
             }
+            // the connect timeout arrives here
             if (cause instanceof HttpTimeoutException) {
                 throw timedOut(timeoutMillis, cause);
             }
@@ -546,7 +552,6 @@ public class S3ObjectStore implements ObjectStore {
         );
         final long timeoutMillis = requestBaseTimeout + transferMillis(request.bodyLength);
         final HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + request.path + (request.query.isEmpty() ? "" : "?" + request.query)))
-                .timeout(Duration.ofMillis(timeoutMillis))
                 .method(
                         request.method,
                         request.body != null
