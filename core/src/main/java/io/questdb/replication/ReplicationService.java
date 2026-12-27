@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DataID;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
@@ -91,6 +92,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * is behind it, become its primary. The node removes it once it is the primary.
      */
     public static final String MIGRATE_PRIMARY_FILE = "_migrate_primary";
+    // how long the promotion flush waits before it asks again for a writer that is busy
+    private static final long PROMOTION_FLUSH_LOCK_RETRY_MILLIS = 10;
     private static final long UPLOAD_BATCH = 10_000;
     private static final int WHOLE_WAL = -1;
     private final ConcurrentLinkedQueue<ReplicationWorker> allWorkers = new ConcurrentLinkedQueue<>();
@@ -870,11 +873,21 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * flushed before writes are admitted, as QuestDB Enterprise does when it promotes a replica. A
      * failed flush stops the engine: the node must not acknowledge writes on top of files it cannot
      * make durable.
+     * <p>
+     * The flush reads each table's _txn and walks the partition directories it names, while the WAL
+     * apply job is at work: a node that restarts with WAL left to apply writes its tables as it catches
+     * up. A _txn read in mid-commit, or a partition directory the writer has replaced since, would fail
+     * the flush and fence a healthy node. The flush therefore locks the writer of every table first,
+     * waiting for each one that is busy, and gives them back when it is done. It locks them under the
+     * WAL apply's own reason: the job then takes the table for one that another apply is serving and
+     * leaves it alone, and the notification sent after the unlock is the one that other apply would send.
+     *
+     * @return false when the service stopped before the tables were flushed
      */
-    private void flushForPromotion() {
+    private boolean flushForPromotion() {
         if (engine.getResolvedCommitMode() != CommitMode.ADAPTIVE) {
             promotionFlushedTableCount = 0;
-            return;
+            return true;
         }
         final ObjHashSet<TableToken> all = new ObjHashSet<>();
         engine.getTableTokens(all, false);
@@ -886,16 +899,39 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             }
         }
         final long start = nanoTime();
+        final int tableCount = tables.size();
+        int lockedCount = 0;
         try {
-            io.questdb.cairo.DurableEpochManifest.fsyncTables(engine, tables);
-        } catch (Throwable th) {
-            LOG.critical().$("could not flush the tables as this node becomes the primary [error=").$(th).I$();
-            engine.handleDataSyncFailure(th);
-            throw th;
+            while (lockedCount < tableCount && isRunning) {
+                final TableToken token = tables.getQuick(lockedCount);
+                if (engine.lockTableWriter(token, TableUtils.WAL_2_TABLE_WRITE_REASON) == null) {
+                    lockedCount++;
+                } else {
+                    status = "primary catching up: waiting for the writer of table " + token.getTableName() + " to flush the table";
+                    sleepQuietly(PROMOTION_FLUSH_LOCK_RETRY_MILLIS);
+                }
+            }
+            if (lockedCount < tableCount) {
+                return false;
+            }
+            try {
+                io.questdb.cairo.DurableEpochManifest.fsyncTables(engine, tables);
+            } catch (Throwable th) {
+                LOG.critical().$("could not flush the tables as this node becomes the primary [error=").$(th).I$();
+                engine.handleDataSyncFailure(th);
+                throw th;
+            }
+        } finally {
+            for (int i = 0; i < lockedCount; i++) {
+                final TableToken token = tables.getQuick(i);
+                engine.unlockTableWriter(token);
+                engine.notifyWalTxnCommitted(token);
+            }
         }
-        promotionFlushedTableCount = tables.size();
-        LOG.info().$("flushed the tables as this node becomes the primary [tables=").$(tables.size())
+        promotionFlushedTableCount = tableCount;
+        LOG.info().$("flushed the tables as this node becomes the primary [tables=").$(tableCount)
                 .$(", ms=").$(TimeUnit.NANOSECONDS.toMillis(nanoTime() - start)).I$();
+        return true;
     }
 
     // the caller holds indexLock; isCommit is false for a renewal that carries no upload
@@ -1635,7 +1671,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 return;
             }
         }
-        flushForPromotion();
+        if (!flushForPromotion()) {
+            return;
+        }
         engine.setRole(ReplicatedCairoEngine.EngineRole.PRIMARY, null);
         status = "primary, epoch " + epoch;
         LOG.advisory().$("replication primary is writable [epoch=").$(epoch).$(", instance=").$(instanceId)

@@ -692,6 +692,60 @@ public class ReplicationFailoverTest extends AbstractReplicationTest {
     }
 
     @Test
+    public void testPromotionFlushWaitsForTableWriter() throws Exception {
+        // A primary that restarts with WAL left to apply becomes writable while the WAL apply job writes its
+        // tables. The flush that precedes the promotion reads _txn and walks the partition directories it
+        // names, so it must keep writers out: a _txn caught in mid-commit would fail the flush and fence
+        // the node. A writer the flush finds busy makes it wait, here the one the test holds.
+        TestUtils.assertMemoryLeak(() -> {
+            final String a = nodeRoot("a");
+            writeConfiguration(a, "primary");
+            try (TestServerMain nodeA = start(a)) {
+                awaitRole(nodeA, EngineRole.PRIMARY);
+                nodeA.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                nodeA.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                awaitApplied(nodeA, "t");
+                awaitUploaded(nodeA, "t");
+            }
+
+            writeConfiguration(a, "primary");
+            final java.util.concurrent.CountDownLatch isTakingOver = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch isWriterHeld = new java.util.concurrent.CountDownLatch(1);
+            try (TestServerMain nodeA = new TestServerMain(io.questdb.Bootstrap.getServerMainArgs(a))) {
+                nodeA.getReplicationService().setTakeoverHookForTesting(() -> {
+                    isTakingOver.countDown();
+                    try {
+                        Assert.assertTrue(isWriterHeld.await(60, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                nodeA.start();
+                Assert.assertTrue(isTakingOver.await(60, TimeUnit.SECONDS));
+                final io.questdb.cairo.TableToken token = nodeA.getEngine().verifyTableName("t");
+                try (io.questdb.cairo.TableWriter writer = nodeA.getEngine().getWriterUnsafe(token, "test")) {
+                    Assert.assertEquals(1, writer.getTxn());
+                    isWriterHeld.countDown();
+                    TestUtils.assertEventually(() -> Assert.assertEquals(
+                            "primary catching up: waiting for the writer of table t to flush the table",
+                            nodeA.getReplicationService().getStatus()
+                    ), 60);
+                    Assert.assertEquals(EngineRole.PRIMARY_CATCHUP, role(nodeA));
+                    Assert.assertEquals(-1, nodeA.getReplicationService().getPromotionFlushedTableCount());
+                    assertWriteRefused(nodeA, "INSERT INTO t VALUES ('2024-01-02', 2)");
+                }
+                awaitRole(nodeA, EngineRole.PRIMARY);
+                Assert.assertEquals(1, nodeA.getReplicationService().getPromotionFlushedTableCount());
+                // the flush gave the writer back: the table takes writes and applies them
+                nodeA.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitApplied(nodeA, "t");
+                nodeA.assertSql("SELECT count() n FROM t", "n\n2\n");
+                awaitUploaded(nodeA, "t");
+            }
+        });
+    }
+
+    @Test
     public void testPromotionNeedsTheMigrationMarker() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String a = nodeRoot("a");
