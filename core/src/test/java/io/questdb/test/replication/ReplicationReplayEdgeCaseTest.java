@@ -1283,6 +1283,30 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testTailRepairKeepsTheColumnsOfTransactionsThatAreNotInTheStoreYet() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // the WAL writer rewrites the segment's _meta in place for each of these, because no transaction
+            // of the segment has rows yet
+            assertLocalTailSurvivesTheRepair("add", "ALTER TABLE t ADD COLUMN x LONG", "(ts, v, x) VALUES ('2024-01-01', 1, 7)", """
+                    ts\tv\tx
+                    2024-01-01T00:00:00.000000Z\t1\t7
+                    """);
+            assertLocalTailSurvivesTheRepair("rename", "ALTER TABLE t RENAME COLUMN v TO w", "(ts, w) VALUES ('2024-01-01', 1)", """
+                    ts\tw
+                    2024-01-01T00:00:00.000000Z\t1
+                    """);
+            assertLocalTailSurvivesTheRepair("drop", "ALTER TABLE t DROP COLUMN v", "(ts) VALUES ('2024-01-01')", """
+                    ts
+                    2024-01-01T00:00:00.000000Z
+                    """);
+            assertLocalTailSurvivesTheRepair("type", "ALTER TABLE t ALTER COLUMN v TYPE VARCHAR", "(ts, v) VALUES ('2024-01-01', 'abc')", """
+                    ts\tv
+                    2024-01-01T00:00:00.000000Z\tabc
+                    """);
+        });
+    }
+
+    @Test
     public void testTailRepairLeavesAppliedTransactionsAloneBeforeTheTrackerKnowsThem() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String a = newDir("repair-applied-a");
@@ -1701,6 +1725,57 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
             }
         }
         return names.toString();
+    }
+
+    // A primary stops with a transaction that the store lacks, in a segment whose first transaction the store
+    // has and the table has not applied. After the restart it uploads the rest, and a replica gets the row.
+    private static void assertLocalTailSurvivesTheRepair(String name, String alter, String insert, String expected) throws Exception {
+        final String a = newDir("repair-tail-a-" + name);
+        final String b = newDir("repair-tail-b-" + name);
+        final MemoryObjectStore store = new MemoryObjectStore();
+        final IndexTable entry;
+        try (ReplicatedCairoEngine primary = newEngine(a, ReplicationRole.PRIMARY);
+             ReplicationWorker pw = worker(store, primary, a)) {
+            primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            primary.execute("UPDATE t SET v = 0");
+            final TableToken token = primary.verifyTableName("t");
+            final TableUploader u = new TableUploader(token, new IndexTable().of(token.getTableId(), createTimestamp(primary, token),
+                    token.getDirName(), "t", IndexTable.KIND_TABLE, 4), false);
+            Assert.assertEquals(1, u.upload(primary, pw, EPOCH, 1, 100));
+            primary.execute(alter);
+            Assert.assertEquals(1, u.upload(primary, pw, EPOCH, 2, 100));
+            u.onCommitted();
+            entry = copy(u.getEntry());
+            primary.execute("INSERT INTO t " + insert);
+            Assert.assertEquals(3, primary.getTableSequencerAPI().lastTxn(token));
+        }
+        try (ReplicatedCairoEngine primary = newEngine(a, ReplicationRole.PRIMARY);
+             ReplicationWorker pw = worker(store, primary, a)) {
+            final TableToken token = primary.verifyTableName("t");
+            final TableReplayer replayer = new TableReplayer(entry.getKey());
+            Assert.assertEquals(0, replayer.replay(primary, entry, pw, null, 100));
+            Assert.assertNull(replayer.getStaleReason());
+            Assert.assertTrue(replayer.isCaughtUp());
+            final TableUploader u = new TableUploader(token, entry, true);
+            u.loadPart(pw);
+            Assert.assertEquals(1, u.upload(primary, pw, EPOCH + 1, 3, 100));
+            u.onCommitted();
+            // the insert went into the segment that the repair wrote again
+            final TxnPart part = decodePart(store.getBytes(StoreKeys.seqPart(entry.getKey(), 0, EPOCH + 1)));
+            Assert.assertEquals(part.getRecord(1).getWalId(), part.getRecord(3).getWalId());
+            Assert.assertEquals(part.getRecord(1).getSegmentId(), part.getRecord(3).getSegmentId());
+            Assert.assertEquals(1, part.getRecord(3).getSegmentTxn());
+            TestUtils.drainWalQueue(primary);
+            Assert.assertFalse(primary.getTableSequencerAPI().isSuspended(token));
+            Assert.assertEquals(expected, rows(primary, "t", "ts"));
+            try (ReplicatedCairoEngine replica = newEngine(b, ReplicationRole.REPLICA);
+                 ReplicationWorker rw = worker(store, replica, b)) {
+                Assert.assertEquals(3, new TableReplayer(entry.getKey()).replay(replica, copy(u.getEntry()), rw, null, 100));
+                TestUtils.drainWalQueue(replica);
+                Assert.assertFalse(replica.getTableSequencerAPI().isSuspended(replica.verifyTableName("t")));
+                Assert.assertEquals(expected, rows(replica, "t", "ts"));
+            }
+        }
     }
 
     private static IndexTable copy(IndexTable t) {

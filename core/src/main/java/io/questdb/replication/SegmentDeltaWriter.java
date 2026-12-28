@@ -46,8 +46,8 @@ import org.jetbrains.annotations.NotNull;
  * the files and the directories it created before returning: the caller publishes the segment's
  * transactions in the sequencer only after that. Rewriting a range the replica already holds writes
  * the same bytes again, so applying a delta twice is harmless; applying again a delta that a later one
- * of the same segment followed writes its records and leaves the end marker and the header to the
- * later one. Not thread-safe.
+ * of the same segment followed writes its records and leaves the end marker, the header and the
+ * {@code _meta} file to the later one. Not thread-safe.
  */
 public class SegmentDeltaWriter implements QuietCloseable {
     private static final int SCRATCH_SIZE = 8;
@@ -80,8 +80,18 @@ public class SegmentDeltaWriter implements QuietCloseable {
         path.trimTo(segLen);
         long eventEnd = -1;
         try {
+            // The ranges leave the header alone, so it says what the segment held before. A segment that
+            // already names a later transaction holds a later delta, or transactions this node wrote itself
+            // and the store lacks. The end marker of this delta would land on the next record's length and
+            // the header would step back, cutting the segment short under a WAL apply that may be reading it.
+            // Its _meta may lack a column of the later transactions: a WAL writer rewrites the file in place
+            // while the segment has no rows. The records are written again all the same.
+            final boolean isEarlierDelta = !isNewSegmentDir && readMaxTxn(fd(segLen, WalUtils.EVENT_FILE_NAME)) > delta.getLastSegmentTxn();
             while (delta.nextRange()) {
                 final String name = delta.getFileName();
+                if (isEarlierDelta && TableUtils.META_FILE_NAME.equals(name)) {
+                    continue;
+                }
                 final long fd = fd(segLen, name);
                 final long len = delta.getFileLength();
                 if (len > 0 && ff.write(fd, delta.getFilePtr(), len, delta.getFileOffset()) != len) {
@@ -98,11 +108,6 @@ public class SegmentDeltaWriter implements QuietCloseable {
                 throw new NativeReader.CorruptObjectException("segment delta carries no event records [path=" + path.trimTo(segLen) + ']');
             }
             final long eventFd = fd(segLen, WalUtils.EVENT_FILE_NAME);
-            // The ranges leave the header alone, so it still says what the segment held before. A segment
-            // that already names a later transaction holds a later delta: the end marker of this one
-            // would land on the next record's length and the header would step back, cutting the segment
-            // short under a WAL apply that may be reading it. The records were written again all the same.
-            final boolean isEarlierDelta = !isNewSegmentDir && readMaxTxn(eventFd) > delta.getLastSegmentTxn();
             if (!isEarlierDelta) {
                 writeInt(eventFd, eventEnd, -1);
                 writeInt(eventFd, WalUtils.WAL_FORMAT_OFFSET_32, delta.getEventFormatVersion());
