@@ -64,7 +64,12 @@ import java.nio.ByteBuffer;
  * {@value #MAX_UNSENT_BYTES} bytes and one more answer;</li>
  * <li>the plaintext of that record, until {@link #send(long, int)} can report it: up to 16 KiB.</li>
  * </ul>
- * That makes 53 KiB at the very most, whatever the peer sends or leaves unread.
+ * That makes 53 KiB of native buffers at the very most, whatever the peer sends or leaves unread. The state that
+ * {@link SSLEngine} keeps on the Java heap comes on top.
+ * <p>
+ * The sizes above are what a call asks for first. When the memory limit refuses them, the call makes do with less:
+ * {@link #recv(long, int)} reads in smaller pieces, and {@link #send(long, int)} sends shorter records. Only when there
+ * is no room for a record at hand does the call fail the connection.
  */
 public final class JavaTlsServerSocket implements Socket {
 
@@ -86,6 +91,11 @@ public final class JavaTlsServerSocket implements Socket {
     // header. The first handshake records may be twice as long for the engine, but not for this socket: no peer that
     // keeps to the protocol sends such.
     private static final int MAX_RECORD_BYTES = 16_709;
+    // The most a record adds to its plaintext, header included. It also holds any record without data that the engine
+    // wraps once the handshake is over: an alert or an answer to a key update.
+    private static final int MAX_RECORD_OVERHEAD_BYTES = MAX_RECORD_BYTES - 16 * 1024;
+    // The most plaintext in a record when the memory limit refuses the room for a full one.
+    private static final int MAX_SHORT_RECORD_PLAINTEXT_BYTES = 2 * 1024;
     // The socket queues no further answer to a key update, and no close_notify, behind more unsent bytes than this.
     // A full data record takes 16.4 KB of it, which leaves a slow reader more than 90 answers of 43 bytes.
     private static final int MAX_UNSENT_BYTES = 20 * 1024;
@@ -613,6 +623,32 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
+     * Grows the input buffer to {@code wanted} bytes, or, when the memory limit refuses that, to the largest half,
+     * quarter and so on that it allows, but not to less than the record at hand takes. A buffer that cannot grow
+     * will do as it is while it has room behind the pending bytes, which start at its front.
+     */
+    private void growInput(int wanted) {
+        final var recordLength = Math.min(getBufferedRecordLength(), MAX_RECORD_BYTES);
+        var capacity = wanted;
+        for (; ; ) {
+            try {
+                inputPtr = Unsafe.realloc(inputPtr, inputCapacity, capacity, MemoryTag.NATIVE_TLS_RSS);
+                inputCapacity = capacity;
+                return;
+            } catch (CairoException e) {
+                final var smaller = Math.max(capacity / 2, recordLength);
+                if (smaller <= inputCapacity || smaller >= capacity) {
+                    if (inputHi < inputCapacity) {
+                        return;
+                    }
+                    throw e;
+                }
+                capacity = smaller;
+            }
+        }
+    }
+
+    /**
      * Bounds what waits for a peer that asks for records and reads none. Past the bound the socket gets a chance to
      * take what is there.
      */
@@ -729,8 +765,7 @@ public final class JavaTlsServerSocket implements Socket {
         }
         final var wanted = Math.min(limit, Math.max(initialBufferCapacity, pending == inputCapacity ? 2 * pending : 0));
         if (inputCapacity < wanted) {
-            inputPtr = Unsafe.realloc(inputPtr, inputCapacity, wanted, MemoryTag.NATIVE_TLS_RSS);
-            inputCapacity = wanted;
+            growInput(wanted);
         }
         final var requested = Math.min(inputCapacity, limit) - pending;
         final var n = delegate.recv(inputPtr + pending, requested);
@@ -886,13 +921,25 @@ public final class JavaTlsServerSocket implements Socket {
             if (outputSize > 0) {
                 // These bytes are encrypted, so they cannot be taken back, yet they are not sent until the socket takes
                 // the rest of their record. Reporting them now would let a caller that closes after its last send()
-                // lose the tail of what it wrote.
+                // lose the tail of what it wrote. The room their record left unused goes first, as the copy may need it.
+                trimOutput();
                 keepUnackedPlaintext(bufferPtr + plainBytesSent, result.bytesConsumed());
                 return plainBytesSent;
             }
             plainBytesSent += result.bytesConsumed();
         }
         return plainBytesSent;
+    }
+
+    /**
+     * Makes room for {@code size} bytes behind the unsent ones.
+     */
+    private void reserveOutput(int size) {
+        final var needed = outputSize + size;
+        if (outputCapacity < needed) {
+            outputPtr = Unsafe.realloc(outputPtr, outputCapacity, needed, MemoryTag.NATIVE_TLS_RSS);
+            outputCapacity = needed;
+        }
     }
 
     /**
@@ -904,7 +951,13 @@ public final class JavaTlsServerSocket implements Socket {
         if (stagedCapacity < size) {
             stagedPtr = Unsafe.free(stagedPtr, stagedCapacity, MemoryTag.NATIVE_TLS_RSS);
             stagedCapacity = 0;
-            stagedPtr = Unsafe.malloc(size, MemoryTag.NATIVE_TLS_RSS);
+            try {
+                stagedPtr = Unsafe.malloc(size, MemoryTag.NATIVE_TLS_RSS);
+            } catch (CairoException e) {
+                // the input buffer may hold more than the records in it take
+                trimInput(true);
+                stagedPtr = Unsafe.malloc(size, MemoryTag.NATIVE_TLS_RSS);
+            }
             stagedCapacity = size;
         }
     }
@@ -913,7 +966,7 @@ public final class JavaTlsServerSocket implements Socket {
      * Gives back all memory but that of the pending bytes. The connection may wait in the dispatcher for long.
      */
     private void trimBuffers() {
-        trimInput();
+        trimInput(false);
         trimStagedPlaintext();
         trimOutput();
         if (unackedPlainLo == unackedPlainHi) {
@@ -924,12 +977,15 @@ public final class JavaTlsServerSocket implements Socket {
         }
     }
 
-    private void trimInput() {
+    /**
+     * @param isForced true takes everything but the pending bytes, however little that is
+     */
+    private void trimInput(boolean isForced) {
         final var pending = inputHi - inputLo;
         if (pending == 0) {
             inputPtr = Unsafe.free(inputPtr, inputCapacity, MemoryTag.NATIVE_TLS_RSS);
             inputCapacity = 0;
-        } else if (isWorthTrimming(pending, inputCapacity)) {
+        } else if (isForced ? pending < inputCapacity : isWorthTrimming(pending, inputCapacity)) {
             inputPtr = moveToOwnBlock(inputPtr, inputCapacity, inputLo, pending);
             inputCapacity = pending;
         } else {
@@ -975,16 +1031,17 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
-     * Encrypts one record behind the unsent ones, in as much room as the engine asks for.
+     * Encrypts one record behind the unsent ones, in as much room as the engine asks for. When the memory limit
+     * refuses that room, the record is a short one.
      */
     private SSLEngineResult wrap(ByteBuffer source) throws SSLException {
         // the engine refuses less room than its packet size, however short the record is
         var room = Math.min(initialBufferCapacity, MAX_RECORD_BYTES);
         for (; ; ) {
-            final var needed = outputSize + room;
-            if (outputCapacity < needed) {
-                outputPtr = Unsafe.realloc(outputPtr, outputCapacity, needed, MemoryTag.NATIVE_TLS_RSS);
-                outputCapacity = needed;
+            try {
+                reserveOutput(room);
+            } catch (CairoException e) {
+                return wrapShortRecord(source);
             }
             resetBufferToPointer(wrapOutputBuffer, outputPtr + outputSize, outputCapacity - outputSize);
             final var offered = wrapOutputBuffer.remaining();
@@ -1031,6 +1088,36 @@ public final class JavaTlsServerSocket implements Socket {
             }
         }
         return true;
+    }
+
+    /**
+     * Encrypts one record of limited length through a buffer on the Java heap, as the engine wants room for a full
+     * record however short this one is. The unsent bytes then grow by the record's own length only.
+     */
+    private SSLEngineResult wrapShortRecord(ByteBuffer source) throws SSLException {
+        // the input buffer may hold more than the records in it take, and the output buffer has grown for the engine
+        trimInput(true);
+        trimOutput();
+        final var length = Math.min(source.remaining(), MAX_SHORT_RECORD_PLAINTEXT_BYTES);
+        // An encrypted record cannot be taken back, and none can follow when one is missing: its room comes first.
+        // Only a handshake message may turn out longer; without room for it the handshake fails.
+        reserveOutput(length + MAX_RECORD_OVERHEAD_BYTES);
+        if (length < source.remaining()) {
+            source.limit(source.position() + length);
+        }
+        var room = MAX_RECORD_BYTES;
+        for (; ; ) {
+            final var record = ByteBuffer.allocate(room);
+            final var result = sslEngine.wrap(source, record);
+            if (result.getStatus() != SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                final var produced = result.bytesProduced();
+                reserveOutput(produced);
+                Unsafe.copyMemory(record.array(), Unsafe.BYTE_OFFSET, null, outputPtr + outputSize, produced);
+                outputSize += produced;
+                return result;
+            }
+            room = growRoom(room);
+        }
     }
 
     private int writeToSocket() {

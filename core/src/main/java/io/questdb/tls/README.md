@@ -40,10 +40,16 @@ TLS support follows the **overlay pattern**:
    `recv()` calls. Between calls a connection keeps only the bytes that are
    pending, and an idle one holds nothing. While a record is on its way, its buffer
    may take up to four times the bytes that have arrived, but never more than the
-   longest record. A connection holds at most 53 KiB: one record (16,709 bytes) of
-   input, 20 KiB of unsent output and one record of plaintext that `send()` has
-   encrypted and not reported yet. The socket closes a connection rather than queue
-   more than that.
+   longest record. A connection holds at most 53 KiB of native buffers: one record
+   (16,709 bytes) of input, 20 KiB of unsent output and one record of plaintext that
+   `send()` has encrypted and not reported yet. The socket closes a connection rather
+   than queue more than that. The JDK's `SSLEngine` keeps its own state on the Java
+   heap, which `NATIVE_TLS_RSS` does not count.
+
+   Buffers count towards the server's memory limit (`ram.usage.limit.bytes`,
+   `ram.usage.limit.percent`). When it refuses a buffer, `recv()` reads in smaller
+   pieces and `send()` sends shorter records, through a temporary buffer on the Java
+   heap. A connection closes only when there is no room for the record at hand.
 
 5. **`PemReader`** -- loads PEM-encoded X.509 certificates and PKCS8 private
    keys to create an `SSLContext`.
@@ -97,6 +103,7 @@ pg.tls.private.key.path=/path/to/pg.key
   be read is reported under the property that set its path.
 - A protocol that is off (`http.enabled=false`, `http.min.enabled=false`,
   `line.tcp.enabled=false` or `pg.enabled=false`) opens no port and needs neither.
+  Nor does ILP/TCP on a read-only instance (`readonly=true`).
 - The certificate and the key fall back separately. A protocol that sets only its
   certificate uses the global key, so the certificate must be issued for that key.
   The server does not compare the two at startup: when they do not match, TLS

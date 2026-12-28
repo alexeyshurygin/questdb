@@ -1454,13 +1454,21 @@ public class JavaTlsServerSocketTest {
     public void testMemoryLimitFailsRecv() throws Exception {
         // Each buffer recv() needs can be refused: the one it reads into, the plaintext buffer behind a caller buffer
         // smaller than the record, and the room for the answer to a key update. The connection fails and closes clean.
-        final var headrooms = new int[]{0, MAX_RECORD + 1_000, MAX_RECORD + 1_000};
+        // Of the key update 10 bytes are there already, and the limit leaves room for the rest of it and nothing else:
+        // with more, the answer finds room.
+        // The last case is a record that fills the input buffer to the last byte.
+        final var headrooms = new int[]{0, MAX_RECORD + 1_000, KEY_UPDATE_SIZE - 10, MAX_RECORD_PLAINTEXT + JDK_RECORD_OVERHEAD};
         for (var i = 0; i < headrooms.length; i++) {
             final var isKeyUpdate = i == 2;
             final var headroom = headrooms[i];
             assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
                 if (isKeyUpdate) {
                     client.keyUpdate();
+                    final var record = transport.toServer.takeAll();
+                    assertEquals(KEY_UPDATE_SIZE, record.length);
+                    transport.toServer.append(record, 0, 10);
+                    assertEquals(0, server.recv(buf, 100));
+                    transport.toServer.append(record, 10, record.length - 10);
                 } else {
                     client.write(pattern(MAX_RECORD_PLAINTEXT, 0));
                 }
@@ -1560,6 +1568,213 @@ public class JavaTlsServerSocketTest {
             assertEquals(-1, n);
             assertEquals("a failed handshake stays failed", -1, server.recv(buf, MEMORY_BUF_SIZE));
             assertEquals(0, transport.tlsMemory());
+        });
+    }
+
+    @Test
+    public void testMemoryLimitInHandshakeFailsOrCompletes() throws Exception {
+        // Whatever the limit leaves, a handshake either completes or fails for good.
+        var completed = 0;
+        for (var headroom = 0; headroom <= 20_000; headroom += 200) {
+            final var limit = headroom;
+            final var isCompleted = new AtomicBoolean();
+            assertWithMemoryConnection(TlsFuzzSupport.newServerContext(), TLS_13, (client, server, transport, buf) -> {
+                server.startTlsSession(null);
+                var n = 0;
+                for (var steps = 0; n == 0 && (!client.isHandshakeDone() || server.isHandshakeInProgress()); steps++) {
+                    assertTrue("the handshake neither completed nor failed", steps < 1_000);
+                    client.pump();
+                    client.assertHealthy();
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + limit);
+                    try {
+                        n = server.recv(buf, MEMORY_BUF_SIZE);
+                    } finally {
+                        Unsafe.setRssMemLimit(0);
+                    }
+                }
+                if (n == 0) {
+                    assertEquals(0, transport.tlsMemory());
+                    isCompleted.set(true);
+                } else {
+                    assertEquals(-1, n);
+                    assertEquals("a failed handshake stays failed", -1, server.recv(buf, MEMORY_BUF_SIZE));
+                }
+            });
+            if (isCompleted.get()) {
+                completed++;
+            } else {
+                assertEquals("more memory must not fail a handshake that less memory completes", 0, completed);
+            }
+        }
+        assertTrue("completed: " + completed, completed > 80 && completed < 101);
+    }
+
+    @Test
+    public void testMemoryLimitLeavesRoomForLongerRoomOfEngine() throws Exception {
+        // the engine gets the room it asks for when the limit refuses a full-size buffer, too
+        final var engine = new ScriptedEngine();
+        final var rooms = new int[2];
+        assertWithMemoryHandshake(engine.context(), -1, TLS_13, (client, server, transport, buf) -> {
+            engine.wrapStep = (delegate, src, dst) -> {
+                rooms[0] = dst.remaining();
+                engine.wrapStep = (delegate2, src2, dst2) -> {
+                    engine.wrapStep = null;
+                    rooms[1] = dst2.remaining();
+                    return delegate2.wrap(src2, dst2);
+                };
+                return new SSLEngineResult(SSLEngineResult.Status.BUFFER_OVERFLOW, SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING, 0, 0);
+            };
+            final var data = pattern(100, 0);
+            putBytes(buf, data);
+            final int n;
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 8 * 1024);
+            try {
+                n = server.send(buf, data.length);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            assertEquals(data.length, n);
+            assertEquals(packetBufferSize(), rooms[0]);
+            assertEquals(2 * rooms[0], rooms[1]);
+            client.pump();
+            client.assertHealthy();
+            assertArrayEquals(data, client.plaintext());
+        });
+    }
+
+    @Test
+    public void testMemoryLimitLeavesRoomForLongRecords() throws Exception {
+        // recv() cannot get the buffer it wants. It reads several records through a smaller one, and a record that is
+        // longer than that one through a buffer of the record's length.
+        final var recordSizes = new int[][]{{3_000, 3_000, 3_000}, {10_000}};
+        final var headrooms = new int[]{8 * 1024, 10_000 + JDK_RECORD_OVERHEAD};
+        for (var i = 0; i < headrooms.length; i++) {
+            final var sizes = recordSizes[i];
+            final var headroom = headrooms[i];
+            assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+                var data = new byte[0];
+                for (var size : sizes) {
+                    final var plain = pattern(size, data.length);
+                    client.write(plain);
+                    data = concat(data, plain);
+                }
+                final int n;
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + headroom);
+                try {
+                    n = server.recv(buf, MEMORY_BUF_SIZE);
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                }
+                assertEquals(data.length, n);
+                assertNativeBytes(data, buf);
+                assertEquals(0, transport.tlsMemory());
+            });
+        }
+    }
+
+    @Test
+    public void testMemoryLimitLeavesRoomForLongSend() throws Exception {
+        // send() cannot get room for a full record: it sends records of 2 KiB. A short write among them is reported
+        // and resumed like any other.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var wireBefore = client.wireSize();
+            final var data = pattern(20_000, 0);
+            putBytes(buf, data);
+            final int first;
+            final int second;
+            transport.sendBudget = 5_000;
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 8 * 1024);
+            try {
+                first = server.send(buf, data.length);
+                transport.sendBudget = Long.MAX_VALUE;
+                second = server.send(buf + first, data.length - first);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            assertEquals("two whole records went out", 2 * 2_048, first);
+            assertEquals(data.length - first, second);
+            assertEquals(0, transport.tlsMemory());
+            client.pump();
+            client.assertHealthy();
+            assertArrayEquals(data, client.plaintext());
+            assertEquals(10, countRecords(client.wire(), wireBefore));
+        });
+    }
+
+    @Test
+    public void testMemoryLimitLeavesRoomForShortWrite() throws Exception {
+        // The limit leaves room for one full-size buffer and a few bytes. The copy of the plaintext that a short write
+        // keeps finds room, as the buffer gives back what the record does not take.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var data = pattern(100, 0);
+            putBytes(buf, data);
+            transport.sendBudget = 10;
+            final int n;
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + MAX_RECORD + 10);
+            try {
+                n = server.send(buf, data.length);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            assertEquals(0, n);
+            transport.sendBudget = Long.MAX_VALUE;
+            assertEquals(data.length, server.send(buf, data.length));
+            client.pump();
+            client.assertHealthy();
+            assertArrayEquals(data, client.plaintext());
+        });
+    }
+
+    @Test
+    public void testMemoryLimitLeavesRoomForSmallMessages() throws Exception {
+        // An established connection keeps working with little room left under the limit: it receives, answers a key
+        // update and sends with buffers smaller than the ones it asks for first.
+        for (var protocol : new String[]{TLS_12, TLS_13}) {
+            for (var headroom : new int[]{1_500, 8 * 1024, 20 * 1024, 40 * 1024, 70 * 1024}) {
+                assertWithMemoryHandshake(-1, protocol, (client, server, transport, buf) -> {
+                    final var message = protocol + ", headroom=" + headroom;
+                    final var question = pattern(3, 0);
+                    final var answer = pattern(3, 7);
+                    if (protocol.equals(TLS_13)) {
+                        client.keyUpdate();
+                    }
+                    client.write(question);
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + headroom);
+                    try {
+                        assertEquals(message, question.length, server.recv(buf, MEMORY_BUF_SIZE));
+                        assertNativeBytes(question, buf);
+                        putBytes(buf, answer);
+                        assertEquals(message, answer.length, server.send(buf, answer.length));
+                    } finally {
+                        Unsafe.setRssMemLimit(0);
+                    }
+                    assertEquals(message, 0, transport.tlsMemory());
+                    client.pump();
+                    client.assertHealthy();
+                    assertArrayEquals(message, answer, client.plaintext());
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testMemoryLimitLeavesRoomForStaging() throws Exception {
+        // The read takes 4 KiB of the 6 KiB there are. The caller has room for less than the record, whose plaintext
+        // finds room, as the input buffer gives back what the record does not take.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var data = pattern(2_500, 0);
+            client.write(data);
+            final int n;
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 6 * 1024);
+            try {
+                n = server.recv(buf, 1_000);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            assertEquals(1_000, n);
+            assertTrue(server.isMorePlaintextBuffered());
+            assertEquals(1_500, server.recv(buf + 1_000, MEMORY_BUF_SIZE - 1_000));
+            assertNativeBytes(data, buf);
         });
     }
 

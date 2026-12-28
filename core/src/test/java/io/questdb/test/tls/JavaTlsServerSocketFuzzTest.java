@@ -464,6 +464,10 @@ public class JavaTlsServerSocketFuzzTest {
             pgUpgrade(h, link);
         }
         h.startTls(s.bufferSize);
+        h.memoryHeadroom = s.memoryHeadroom;
+        if (s.memoryHeadroom > 0) {
+            coverage.hit(s.memoryHeadroom < Scenario.FULL_RECORDS_HEADROOM ? Coverage.LITTLE_MEMORY : Coverage.LITTLE_MEMORY + 1);
+        }
 
         final byte[] up = s.up;
         final byte[] down = s.down;
@@ -1074,7 +1078,9 @@ public class JavaTlsServerSocketFuzzTest {
         static final int GROWTH_IN_HANDSHAKE = 7;
         static final int HANDSHAKE_OUTPUT_PENDING = 9;
         // one counter per hostile kind follows
-        static final int KIND_FIRST = 34;
+        static final int KIND_FIRST = 36;
+        // the two follow each other: room for records of 2 KiB, room for full ones
+        static final int LITTLE_MEMORY = 34;
         static final int ONE_BYTE_CHUNKS = 12;
         static final int OUTCOME_RECV_FAILED = 30;
         static final int OUTCOME_SEND_FAILED = 31;
@@ -1195,6 +1201,8 @@ public class JavaTlsServerSocketFuzzTest {
             NAMES[OUTCOME_SEND_FAILED] = "send failed";
             NAMES[OUTCOME_TLSIO_FAILED] = "tlsIO failed";
             NAMES[SURVIVED] = "connection survived";
+            NAMES[LITTLE_MEMORY] = "memory limit leaves room for short records";
+            NAMES[LITTLE_MEMORY + 1] = "memory limit leaves room for full records";
             for (int kind = 0; kind < HostileSession.KIND_COUNT; kind++) {
                 NAMES[KIND_FIRST + kind] = "hostile " + HostileSession.KIND_NAMES[kind];
             }
@@ -1476,6 +1484,8 @@ public class JavaTlsServerSocketFuzzTest {
         // so the read is due without any event on the transport. The test samples it after recv() and send(),
         // never after tlsIO(), because the dispatcher does not look at it there either.
         boolean isReadRepublished;
+        // what recv(), send() and tlsIO() may allocate on top of what is in use when they start; 0 means no limit
+        int memoryHeadroom;
         private final long buf;
         private final InMemoryNetworkFacade nf = new InMemoryNetworkFacade();
         private int bufferSize;
@@ -1563,6 +1573,7 @@ public class JavaTlsServerSocketFuzzTest {
             assertFalse(socket.isTlsSessionStarted());
             assertFalse(socket.isHandshakeInProgress());
             isReadRepublished = false;
+            memoryHeadroom = 0;
             bufferSize = 0;
             return link;
         }
@@ -1573,7 +1584,13 @@ public class JavaTlsServerSocketFuzzTest {
         int recv(int len) {
             Unsafe.putLong(buf + len, CANARY);
             nf.beginOperation(spinLimit(len));
-            final int n = socket.recv(buf, len);
+            final int n;
+            limitMemory();
+            try {
+                n = socket.recv(buf, len);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
             assertEquals("recv() wrote past the caller's buffer", CANARY, Unsafe.getLong(buf + len));
             assertTrue("recv() returned more than the buffer holds [n=" + n + ", len=" + len + ']', n <= len);
             isReadRepublished = socket.isMorePlaintextBuffered();
@@ -1591,7 +1608,13 @@ public class JavaTlsServerSocketFuzzTest {
         int send(byte[] source, int off, int len) {
             Unsafe.copyMemory(source, Unsafe.BYTE_OFFSET + off, null, buf, len);
             nf.beginOperation(spinLimit(len));
-            final int n = socket.send(buf, len);
+            final int n;
+            limitMemory();
+            try {
+                n = socket.send(buf, len);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
             assertTrue("send() took more than it was given [n=" + n + ", len=" + len + ']', n <= len);
             isReadRepublished = socket.isMorePlaintextBuffered();
             afterOperation();
@@ -1634,7 +1657,13 @@ public class JavaTlsServerSocketFuzzTest {
 
         int tlsIO(int flags) {
             nf.beginOperation(spinLimit(0));
-            final int n = socket.tlsIO(flags);
+            final int n;
+            limitMemory();
+            try {
+                n = socket.tlsIO(flags);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
             afterOperation();
             return n;
         }
@@ -1669,6 +1698,10 @@ public class JavaTlsServerSocketFuzzTest {
             } else if (isGrown) {
                 coverage.hit(Coverage.GROWTH_AFTER_HANDSHAKE);
             }
+        }
+
+        private void limitMemory() {
+            Unsafe.setRssMemLimit(memoryHeadroom > 0 ? Unsafe.getRssMemUsed() + memoryHeadroom : 0);
         }
 
         private long spinLimit(int len) {
@@ -3097,6 +3130,13 @@ public class JavaTlsServerSocketFuzzTest {
         static final int ENDING_CLOSE = 0;
         static final int ENDING_CLOSE_CLEAN = 1;
         static final int ENDING_SHUTDOWN = 2;
+        // Enough for any call: a record of input with its plaintext, or a record of output with a copy of its
+        // plaintext, and an answer to a key update.
+        static final int FULL_RECORDS_HEADROOM = 40 * 1024;
+        // the same for records of up to 2 KiB
+        static final int SHORT_RECORDS_HEADROOM = 6 * 1024;
+        // Less than the room of a full record, which the socket would take, and then fail for want of room for a copy.
+        static final int SHORT_RECORDS_MAX_HEADROOM = 16_000;
         static final int QUEUED_ALL = 2;
         static final int QUEUED_NONE = 0;
         static final int QUEUED_PART = 1;
@@ -3113,6 +3153,8 @@ public class JavaTlsServerSocketFuzzTest {
         // the server sends nothing of its own until the bytes of its handshake have been counted
         boolean isHandshakeMeasured;
         boolean isPgStyle;
+        // how much memory the limit leaves to each call, or 0 for no limit
+        int memoryHeadroom;
         int peerPort = 1;
         // how much of the ClientHello is on the wire before startTlsSession()
         int preQueued;
@@ -3150,6 +3192,7 @@ public class JavaTlsServerSocketFuzzTest {
             s.up = randomBytes(rnd, rnd.nextInt(3) == 0 ? 0 : 1 + rnd.nextInt(2_000));
             s.down = randomBytes(rnd, rnd.nextInt(3) == 0 ? 0 : 1 + rnd.nextInt(2_000));
             s.settleDriver();
+            s.settleMemory(rnd);
             return s;
         }
 
@@ -3188,6 +3231,7 @@ public class JavaTlsServerSocketFuzzTest {
             s.up = randomBytes(rnd, payloadSize(rnd, s.bufferSize, s.upCap(maxPayload)));
             s.down = randomBytes(rnd, payloadSize(rnd, s.bufferSize, s.downCap(maxPayload)));
             s.settleDriver();
+            s.settleMemory(rnd);
             return s;
         }
 
@@ -3214,6 +3258,7 @@ public class JavaTlsServerSocketFuzzTest {
                     + ", handshakeDriver=" + handshakeDriver
                     + ", handshakeMeasured=" + isHandshakeMeasured
                     + ", resumable=" + (clientContext != null)
+                    + ", memoryHeadroom=" + memoryHeadroom
                     + ", ending=" + ending;
         }
 
@@ -3298,6 +3343,19 @@ public class JavaTlsServerSocketFuzzTest {
             // send() can move the handshake only when the server has something to send
             if (handshakeDriver == DRIVER_SEND && down.length == 0) {
                 handshakeDriver = DRIVER_RECV;
+            }
+        }
+
+        /**
+         * A third of the connections run under a memory limit that leaves room for the records at hand, and less than
+         * the socket asks for first. The server has to serve them as if there were no limit.
+         */
+        private void settleMemory(Rnd rnd) {
+            if (rnd.nextInt(3) == 0) {
+                final var isShortRecords = clientRecordClass < 2 || up.length <= 2_000;
+                memoryHeadroom = isShortRecords && rnd.nextInt(4) != 0
+                        ? SHORT_RECORDS_HEADROOM + rnd.nextInt(SHORT_RECORDS_MAX_HEADROOM - SHORT_RECORDS_HEADROOM)
+                        : FULL_RECORDS_HEADROOM + rnd.nextInt(40 * 1024);
             }
         }
 
