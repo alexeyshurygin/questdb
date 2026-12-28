@@ -31,6 +31,7 @@ import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.network.Socket;
 import io.questdb.network.TlsSessionInitFailedException;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
@@ -1452,12 +1453,12 @@ public class JavaTlsServerSocketTest {
 
     @Test
     public void testMemoryLimitFailsRecv() throws Exception {
-        // Each buffer recv() needs can be refused: the one it reads into, the plaintext buffer behind a caller buffer
-        // smaller than the record, and the room for the answer to a key update. The connection fails and closes clean.
+        // Two buffers that recv() needs can be refused: the one it reads into, which has to hold a whole record, and
+        // the room for the answer to a key update. The connection fails and closes clean.
+        // The second case leaves one byte less than the record takes: the read stops short of the record's end.
         // Of the key update 10 bytes are there already, and the limit leaves room for the rest of it and nothing else:
         // with more, the answer finds room.
-        // The last case is a record that fills the input buffer to the last byte.
-        final var headrooms = new int[]{0, MAX_RECORD + 1_000, KEY_UPDATE_SIZE - 10, MAX_RECORD_PLAINTEXT + JDK_RECORD_OVERHEAD};
+        final var headrooms = new int[]{0, MAX_RECORD_PLAINTEXT + JDK_RECORD_OVERHEAD - 1, KEY_UPDATE_SIZE - 10};
         for (var i = 0; i < headrooms.length; i++) {
             final var isKeyUpdate = i == 2;
             final var headroom = headrooms[i];
@@ -1481,8 +1482,16 @@ public class JavaTlsServerSocketTest {
                     Unsafe.setRssMemLimit(0);
                 }
                 assertEquals(-1, n);
-                assertEquals("bytes left in the socket", headroom == 0 ? arrived : 0, transport.toServer.available());
+                final var left = transport.toServer.available();
+                if (isKeyUpdate) {
+                    assertEquals("bytes left in the socket", 0, left);
+                } else if (headroom == 0) {
+                    assertEquals("bytes left in the socket", arrived, left);
+                } else {
+                    assertTrue("bytes left in the socket: " + left, left > 0 && left < arrived);
+                }
                 assertFalse(server.isMorePlaintextBuffered());
+                assertEquals(0, transport.tlsMemory());
             });
         }
     }
@@ -1703,8 +1712,9 @@ public class JavaTlsServerSocketTest {
 
     @Test
     public void testMemoryLimitLeavesRoomForShortWrite() throws Exception {
-        // The limit leaves room for one full-size buffer and a few bytes. The copy of the plaintext that a short write
-        // keeps finds room, as the buffer gives back what the record does not take.
+        // The limit leaves room for one full-size buffer and a few bytes, which is less than a full record and the
+        // copy of the caller's plaintext take together. send() takes the room for a short record and its copy, so the
+        // copy that a short write keeps has its room.
         assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
             final var data = pattern(100, 0);
             putBytes(buf, data);
@@ -1800,6 +1810,167 @@ public class JavaTlsServerSocketTest {
             assertEquals(data.length, server.recv(buf, MEMORY_BUF_SIZE));
             assertNativeBytes(data, buf);
         });
+    }
+
+    @Test
+    public void testMemoryLimitServesRecvWheneverLessMemoryDoes() throws Exception {
+        // recv() needs room for the record it reads and for nothing else, whatever the caller's buffer and whatever
+        // follows the record in the socket: it fails below the length of the longest record and works from there up.
+        // The limit stays in place over all calls of a connection, as the server's does.
+        // Each row: the protocol, the caller's buffer, the plaintext of the records the socket holds.
+        final var rows = new Object[][]{
+                {TLS_13, MEMORY_BUF_SIZE, new int[]{16_000}},
+                {TLS_13, 900, new int[]{16_000}},
+                {TLS_12, 900, new int[]{16_000}},
+                {TLS_13, 900, new int[]{5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000}},
+                {TLS_13, MEMORY_BUF_SIZE, new int[]{5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000}},
+                {TLS_13, 900, new int[]{16_000, 16_000}},
+                {TLS_13, 1, new int[]{300, 200}},
+                // room for the plaintext of the first record, and less than the engine wants for it
+                {TLS_13, 310, new int[]{300, 200}},
+        };
+        for (var row : rows) {
+            final var protocol = (String) row[0];
+            final var callerRoom = (int) row[1];
+            final var sizes = (int[]) row[2];
+            final var served = new StringBuilder();
+            final var refused = new StringBuilder();
+            final var longestRecord = new int[1];
+            for (var step = -2; step <= 40; step++) {
+                final var at = step;
+                assertWithMemoryHandshake(-1, protocol, (client, server, transport, buf) -> {
+                    var data = new byte[0];
+                    for (var size : sizes) {
+                        final var plain = pattern(size, data.length);
+                        final var record = client.encrypt(plain);
+                        assertEquals("one record", record.length, recordLength(record, 0));
+                        longestRecord[0] = Math.max(longestRecord[0], record.length);
+                        transport.toServer.append(record, 0, record.length);
+                        data = concat(data, plain);
+                    }
+                    // the two steps before the sweep sit on either side of the least room that serves
+                    final var headroom = at < 0 ? longestRecord[0] + at + 1 : at * 1_000;
+                    var got = 0;
+                    var n = 0;
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + headroom);
+                    try {
+                        for (var calls = 0; got < data.length; calls++) {
+                            assertTrue("recv() makes no progress", calls < 100_000);
+                            n = server.recv(buf + got, Math.min(callerRoom, MEMORY_BUF_SIZE - got));
+                            if (n <= 0) {
+                                break;
+                            }
+                            got += n;
+                        }
+                    } finally {
+                        Unsafe.setRssMemLimit(0);
+                    }
+                    if (got == data.length) {
+                        assertNativeBytes(data, buf);
+                        served.append(headroom).append(' ');
+                    } else {
+                        assertEquals("the connection fails on its first record", 0, got);
+                        assertEquals(-1, n);
+                        assertFalse(server.isMorePlaintextBuffered());
+                        refused.append(headroom).append(' ');
+                    }
+                    assertEquals(0, transport.tlsMemory());
+                });
+            }
+            final var expectedServed = new StringBuilder();
+            final var expectedRefused = new StringBuilder();
+            for (var step = -2; step <= 40; step++) {
+                final var headroom = step < 0 ? longestRecord[0] + step + 1 : step * 1_000;
+                (headroom >= longestRecord[0] ? expectedServed : expectedRefused).append(headroom).append(' ');
+            }
+            final var message = protocol + ", caller's buffer of " + callerRoom + ", records of " + Arrays.toString(sizes);
+            assertEquals("headrooms that serve: " + message, expectedServed.toString(), served.toString());
+            assertEquals("headrooms that fail: " + message, expectedRefused.toString(), refused.toString());
+        }
+    }
+
+    @Test
+    public void testMemoryLimitServesSendWheneverLessMemoryDoes() throws Exception {
+        // send() takes the room for a record and for the copy of its plaintext before it encrypts the record: for a
+        // full record when the limit allows both, for a record of 2 KiB otherwise. It fails only below the room for
+        // the short record, which is twice its plaintext and the overhead of a record, with nothing encrypted, and
+        // works from there up, whatever the socket takes.
+        // The limit stays in place over all calls of a connection, as the server's does.
+        // Each row: the protocol, the bytes to send, the bytes the socket takes at first.
+        final var rows = new Object[][]{
+                {TLS_13, 16_000, 50L},
+                {TLS_13, 16_000, 0L},
+                {TLS_13, 16_000, Long.MAX_VALUE},
+                {TLS_12, 16_000, 50L},
+                {TLS_13, 100, 10L},
+                {TLS_13, 2_048, 50L},
+                {TLS_13, 40_000, 20_000L},
+                {TLS_12, 40_000, Long.MAX_VALUE},
+        };
+        // what a record may add to its plaintext: the room of the longest record less 16 KiB
+        final var recordOverhead = MAX_RECORD - 16_384;
+        for (var row : rows) {
+            final var protocol = (String) row[0];
+            final var length = (int) row[1];
+            final var budget = (long) row[2];
+            final var shortRecord = Math.min(length, 2_048);
+            final var leastRoom = 2 * shortRecord + recordOverhead;
+            final var fullRecordRoom = Math.min(length, 16_384) + MAX_RECORD;
+            final var headrooms = new IntList();
+            for (var headroom = 0; headroom <= 40_000; headroom += 1_000) {
+                headrooms.add(headroom);
+            }
+            headrooms.add(leastRoom - 1);
+            headrooms.add(leastRoom);
+            headrooms.add(fullRecordRoom - 1);
+            headrooms.add(fullRecordRoom);
+            for (int i = 0, k = headrooms.size(); i < k; i++) {
+                final var headroom = headrooms.getQuick(i);
+                final var message = protocol + ", " + length + " bytes, the socket takes " + budget + ", headroom=" + headroom;
+                assertWithMemoryHandshake(-1, protocol, (client, server, transport, buf) -> {
+                    final var wireBefore = client.wireSize();
+                    final var sentBefore = transport.toClient.totalWritten;
+                    final var data = pattern(length, 0);
+                    putBytes(buf, data);
+                    transport.sendBudget = budget;
+                    var sent = 0;
+                    var n = 0;
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + headroom);
+                    try {
+                        for (var calls = 0; sent < length; calls++) {
+                            assertTrue(message, calls < 100);
+                            n = server.send(buf + sent, length - sent);
+                            if (n < 0) {
+                                break;
+                            }
+                            sent += n;
+                            transport.sendBudget = Long.MAX_VALUE;
+                        }
+                    } finally {
+                        Unsafe.setRssMemLimit(0);
+                    }
+                    if (headroom < leastRoom) {
+                        assertEquals(message, -1, n);
+                        assertEquals(message, 0, sent);
+                        assertEquals("nothing is encrypted: " + message, sentBefore, transport.toClient.totalWritten);
+                        assertEquals(message, 0, transport.tlsMemory());
+                        return;
+                    }
+                    assertEquals(message, length, sent);
+                    assertEquals(message, 0, transport.tlsMemory());
+                    client.pump();
+                    client.assertHealthy();
+                    assertArrayEquals(message, data, client.plaintext());
+                    // each record is a full one when the limit has room for it and its copy, and a short one otherwise
+                    final var fullRecord = protocol.equals(TLS_13) ? MAX_RECORD_PLAINTEXT : 16_384;
+                    var expectedRecords = 0;
+                    for (var left = length; left > 0; expectedRecords++) {
+                        left -= Math.min(left, Math.min(left, 16_384) + MAX_RECORD <= headroom ? fullRecord : 2_048);
+                    }
+                    assertEquals(message, expectedRecords, countRecords(client.wire(), wireBefore));
+                });
+            }
+        }
     }
 
     @Test
@@ -2394,6 +2565,22 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
+    public void testSendFailsWhenEngineTakesMoreThanTheSocketOffered() throws Exception {
+        // The copy that a short write keeps has the room that send() set aside for it before the record was
+        // encrypted. An engine that reports more plaintext taken than it was offered fails the connection.
+        final var engine = new ScriptedEngine();
+        assertWithMemoryHandshake(engine.context(), -1, TLS_13, (client, server, transport, buf) -> {
+            engine.wrapStep = (delegate, src, dst) -> {
+                final var result = delegate.wrap(src, dst);
+                return new SSLEngineResult(result.getStatus(), result.getHandshakeStatus(), result.bytesConsumed() + 1, result.bytesProduced());
+            };
+            putBytes(buf, pattern(100, 0));
+            transport.sendBudget = 10;
+            assertEquals(-1, server.send(buf, 100));
+        });
+    }
+
+    @Test
     public void testSendGivesEngineTheRoomItAsksFor() throws Exception {
         // The JDK engine wraps every record into a buffer with room for one packet. An engine that asks for more
         // when send() wraps data gets it: send() doubles the room and wraps again.
@@ -2439,22 +2626,34 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
-    public void testSendUnderMemoryLimitFailsWhenShortWriteCannotBeKept() throws Exception {
-        // After a short write send() keeps a copy of the plaintext it encrypted. When the RSS limit leaves room for
-        // the ciphertext and not for the copy, send() fails the connection instead of throwing at the caller.
+    public void testSendUnderMemoryLimitKeepsShortWriteOfShortRecord() throws Exception {
+        // After a short write send() keeps a copy of the plaintext it encrypted. The RSS limit leaves room for a full
+        // record and not for its copy as well: send() encrypts a record of 2 KiB, for which it has both, and the
+        // connection goes on.
         assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
-            putBytes(buf, pattern(MAX_RECORD_PLAINTEXT, 0));
+            final var data = pattern(MAX_RECORD_PLAINTEXT, 0);
+            putBytes(buf, data);
             transport.sendBudget = 10;
             final var sentBefore = transport.toClient.totalWritten;
-            final int n;
+            final int first;
+            final int second;
             Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + MAX_RECORD + 1_000);
             try {
-                n = server.send(buf, MAX_RECORD_PLAINTEXT);
+                first = server.send(buf, data.length);
+                assertEquals("a part of the first record went out", 10, transport.toClient.totalWritten - sentBefore);
+                final var unsent = recordLength(transport.toClient.copyAll(), 0) - 10;
+                assertEquals("the unsent ciphertext and its plaintext", unsent + 2_048, transport.tlsMemory());
+                transport.sendBudget = Long.MAX_VALUE;
+                second = server.send(buf, data.length);
             } finally {
                 Unsafe.setRssMemLimit(0);
             }
-            assertEquals(-1, n);
-            assertEquals("the record was encrypted and sent in part", 10, transport.toClient.totalWritten - sentBefore);
+            assertEquals(0, first);
+            assertEquals(data.length, second);
+            assertEquals(0, transport.tlsMemory());
+            client.pump();
+            client.assertHealthy();
+            assertArrayEquals(data, client.plaintext());
         });
     }
 

@@ -466,7 +466,7 @@ public class JavaTlsServerSocketFuzzTest {
         h.startTls(s.bufferSize);
         h.memoryHeadroom = s.memoryHeadroom;
         if (s.memoryHeadroom > 0) {
-            coverage.hit(s.memoryHeadroom < Scenario.FULL_RECORDS_HEADROOM ? Coverage.LITTLE_MEMORY : Coverage.LITTLE_MEMORY + 1);
+            coverage.hit(Coverage.LITTLE_MEMORY + Scenario.memoryBand(s.memoryHeadroom));
         }
 
         final byte[] up = s.up;
@@ -1078,8 +1078,8 @@ public class JavaTlsServerSocketFuzzTest {
         static final int GROWTH_IN_HANDSHAKE = 7;
         static final int HANDSHAKE_OUTPUT_PENDING = 9;
         // one counter per hostile kind follows
-        static final int KIND_FIRST = 36;
-        // the two follow each other: room for records of 2 KiB, room for full ones
+        static final int KIND_FIRST = 37;
+        // the three follow each other in the order of Scenario.memoryBand()
         static final int LITTLE_MEMORY = 34;
         static final int ONE_BYTE_CHUNKS = 12;
         static final int OUTCOME_RECV_FAILED = 30;
@@ -1202,7 +1202,8 @@ public class JavaTlsServerSocketFuzzTest {
             NAMES[OUTCOME_TLSIO_FAILED] = "tlsIO failed";
             NAMES[SURVIVED] = "connection survived";
             NAMES[LITTLE_MEMORY] = "memory limit leaves room for short records";
-            NAMES[LITTLE_MEMORY + 1] = "memory limit leaves room for full records";
+            NAMES[LITTLE_MEMORY + 1] = "memory limit leaves room for full records in and short records out";
+            NAMES[LITTLE_MEMORY + 2] = "memory limit leaves room for full records";
             for (int kind = 0; kind < HostileSession.KIND_COUNT; kind++) {
                 NAMES[KIND_FIRST + kind] = "hostile " + HostileSession.KIND_NAMES[kind];
             }
@@ -3130,13 +3131,15 @@ public class JavaTlsServerSocketFuzzTest {
         static final int ENDING_CLOSE = 0;
         static final int ENDING_CLOSE_CLEAN = 1;
         static final int ENDING_SHUTDOWN = 2;
-        // Enough for any call: a record of input with its plaintext, or a record of output with a copy of its
-        // plaintext, and an answer to a key update.
-        static final int FULL_RECORDS_HEADROOM = 40 * 1024;
-        // the same for records of up to 2 KiB
+        // The room send() takes for a full record: the record and the copy of its plaintext. With less it sends
+        // records of 2 KiB.
+        static final int FULL_RECORDS_HEADROOM = 16_709 + MAX_RECORD_PLAINTEXT;
+        static final int MAX_HEADROOM = 80 * 1024;
+        // Enough for recv() of any record: the record, which may be a full one, and 1 KiB to spare for what a
+        // handshake still owes. send() gets by with far less.
+        static final int RECORD_HEADROOM = 16_709 + 1_024;
+        // enough for any call when the client's records are of up to 2 KiB: such a record and its plaintext both ways
         static final int SHORT_RECORDS_HEADROOM = 6 * 1024;
-        // Less than the room of a full record, which the socket would take, and then fail for want of room for a copy.
-        static final int SHORT_RECORDS_MAX_HEADROOM = 16_000;
         static final int QUEUED_ALL = 2;
         static final int QUEUED_NONE = 0;
         static final int QUEUED_PART = 1;
@@ -3347,15 +3350,25 @@ public class JavaTlsServerSocketFuzzTest {
         }
 
         /**
+         * @return which of three bands a memory limit falls into: room for less than a full record, room for a full
+         * record of input and short records of output, room for full records both ways
+         */
+        static int memoryBand(int headroom) {
+            return headroom < RECORD_HEADROOM ? 0 : headroom < FULL_RECORDS_HEADROOM ? 1 : 2;
+        }
+
+        /**
          * A third of the connections run under a memory limit that leaves room for the records at hand, and less than
-         * the socket asks for first. The server has to serve them as if there were no limit.
+         * the socket asks for first: any amount from the least that the client's records need. The server has to
+         * serve them as if there were no limit.
          */
         private void settleMemory(Rnd rnd) {
             if (rnd.nextInt(3) == 0) {
                 final var isShortRecords = clientRecordClass < 2 || up.length <= 2_000;
-                memoryHeadroom = isShortRecords && rnd.nextInt(4) != 0
-                        ? SHORT_RECORDS_HEADROOM + rnd.nextInt(SHORT_RECORDS_MAX_HEADROOM - SHORT_RECORDS_HEADROOM)
-                        : FULL_RECORDS_HEADROOM + rnd.nextInt(40 * 1024);
+                final var band = isShortRecords ? rnd.nextInt(3) : 1 + rnd.nextInt(2);
+                final var lo = band == 0 ? SHORT_RECORDS_HEADROOM : band == 1 ? RECORD_HEADROOM : FULL_RECORDS_HEADROOM;
+                final var hi = band == 0 ? RECORD_HEADROOM : band == 1 ? FULL_RECORDS_HEADROOM : MAX_HEADROOM;
+                memoryHeadroom = lo + rnd.nextInt(hi - lo);
             }
         }
 

@@ -47,9 +47,25 @@ TLS support follows the **overlay pattern**:
    heap, which `NATIVE_TLS_RSS` does not count.
 
    Buffers count towards the server's memory limit (`ram.usage.limit.bytes`,
-   `ram.usage.limit.percent`). When it refuses a buffer, `recv()` reads in smaller
-   pieces and `send()` sends shorter records, through a temporary buffer on the Java
-   heap. A connection closes only when there is no room for the record at hand.
+   `ram.usage.limit.percent`). When it refuses a buffer, a call makes do with less,
+   and a call that works with some room under the limit works with any more room
+   than that:
+
+   - `recv()` reads in smaller pieces, down to the one record on its way, and
+     decrypts a record that the caller has no room for through a temporary buffer
+     on the Java heap. The connection closes only when the limit has no room for
+     the ciphertext of that record: 16,709 bytes at most.
+   - `send()` takes the room for a record and for the copy of its plaintext before
+     it encrypts the record: up to 33,093 bytes for a full record. When the limit
+     refuses them, it sends records of at most 2 KiB through a temporary buffer on
+     the Java heap; such a record takes twice its plaintext and 325 bytes, 4,421
+     bytes at most. The connection closes only when the limit refuses those, and
+     nothing has been encrypted then.
+   - A handshake record, an answer to a key update and `close_notify` take 325
+     bytes, or their own length when they are longer.
+
+   The limit counts the memory of the whole server, so the room it leaves to a call
+   is what the other threads leave.
 
 5. **`PemReader`** -- loads PEM-encoded X.509 certificates and PKCS8 private
    keys to create an `SSLContext`.
