@@ -140,13 +140,14 @@ public class TableUploader {
     }
 
     /**
-     * Whether the uploader still needs sequencer part {@code partId} of the local log.
+     * Whether this node still needs sequencer part {@code partId} of the local log: for the transactions
+     * not uploaded yet, and for the last one that is, which the next start compares with the store's.
      */
     public boolean isSeqPartPinned(long partId) {
         if (localPartSize < 1) {
             return true;
         }
-        return partId >= committedTxn / localPartSize;
+        return partId >= (committedTxn - 1) / localPartSize;
     }
 
     /**

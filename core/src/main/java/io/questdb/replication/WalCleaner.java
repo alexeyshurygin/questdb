@@ -48,7 +48,9 @@ import java.util.List;
  * would, restored from any of its newest that many, resume past the cutoff. A dropped table's
  * objects go after {@code replication.primary.cleaner.dropped.table.cooloff}. Parts are deleted
  * whole; the table's first transaction in the index moves past them first, so a replica never reads
- * a part that is about to disappear.
+ * a part that is about to disappear. The last part before that first transaction stays until the next
+ * time: a node whose log ends right there compares its last transaction with the record in it, see
+ * {@link TableReplayer}.
  */
 public class WalCleaner {
     private static final Log LOG = LogFactory.getLog(WalCleaner.class);
@@ -108,7 +110,8 @@ public class WalCleaner {
     }
 
     /**
-     * Plans the deletion of a table's parts that end at or before {@code cutoff}.
+     * Plans the deletion of a table's transactions up to the last part that ends at or before
+     * {@code cutoff}: their WAL deltas, and every transaction log part but that last one.
      *
      * @return the keys to delete and the table's new first transaction, or null when nothing goes
      */
@@ -135,7 +138,7 @@ public class WalCleaner {
         final String seqPrefix = StoreKeys.tablePrefix(tableKey) + "seq/";
         store.list(seqPrefix, null, (key, size) -> {
             final long part = parsePart(key.substring(seqPrefix.length()));
-            if (part >= 0 && part <= lastDeletable) {
+            if (part >= 0 && part < lastDeletable) {
                 plan.keys.add(key);
             }
             return true;

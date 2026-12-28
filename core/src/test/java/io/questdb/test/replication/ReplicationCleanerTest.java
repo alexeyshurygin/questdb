@@ -70,11 +70,12 @@ public class ReplicationCleanerTest extends AbstractReplicationTest {
                 final String tKey = tableKey(primary, "t");
                 final String goneKey = tableKey(primary, "gone");
                 Assert.assertEquals(5, seqObjects(tKey));
-                // a checkpoint at txn 9 makes parts 0..3 (txns 1..8) unnecessary
+                // a checkpoint at txn 9 makes parts 0..3 (txns 1..8) unnecessary; part 3 stays all the same, for
+                // the record of txn 8, which a node that ends there compares its own with
                 primary.execute("CHECKPOINT CREATE");
                 primary.execute("CHECKPOINT RELEASE");
                 TestUtils.assertEventually(() -> Assert.assertTrue(Files.exists(Paths.get(storeRoot, "_checkpoints"))), 30);
-                TestUtils.assertEventually(() -> Assert.assertEquals(1, seqObjects(tKey)), 30);
+                TestUtils.assertEventually(() -> Assert.assertEquals(2, seqObjects(tKey)), 30);
                 // the dropped table's objects go after the (zero) cooloff
                 primary.execute("DROP TABLE gone");
                 TestUtils.assertEventually(() -> Assert.assertEquals(0, objectCount(goneKey, null)), 30);
@@ -133,9 +134,10 @@ public class ReplicationCleanerTest extends AbstractReplicationTest {
                 Assert.assertEquals(4, seqObjects(tKey));
                 primary.execute("CHECKPOINT CREATE");
                 primary.execute("CHECKPOINT RELEASE");
-                // the older of the two checkpoints holds txns 1..4: parts 0 and 1 go, parts 2 and 3 stay.
+                // The older of the two checkpoints holds txns 1..4: part 0 goes, part 1 stays for the record of txn
+                // 4, parts 2 and 3 stay.
                 // Had the restart lost the first checkpoint, the cleaner would still wait for a second one.
-                TestUtils.assertEventually(() -> Assert.assertEquals(2, seqObjects(tKey)), 30);
+                TestUtils.assertEventually(() -> Assert.assertEquals(3, seqObjects(tKey)), 30);
                 primary.assertSql("SELECT count() n FROM t", "n\n8\n");
             }
         });

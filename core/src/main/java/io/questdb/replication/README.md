@@ -225,7 +225,10 @@ them.
    node dropped before the drop reached the store is not created again: the
    drop goes up with the rest of the node's local tail. A node that cannot
    build one of the store's tables, or finds one of its objects missing in five
-   attempts, fences itself instead of opening writes without the table.
+   attempts, fences itself instead of opening writes without the table. Holding
+   as many transactions as the store is not enough: the node also waits until it
+   has compared its history with the store's and has repaired the WAL data of the
+   transactions its tables have not applied.
 6. **Promotion guard.** A node started as primary takes a store over by itself
    only when it is that store's own primary coming back: the index names it as
    the owner and holds nothing the node lacks. Any other node (a replica being
@@ -249,7 +252,10 @@ them.
 8. **DataID.** A node only joins a store of the same database. A replica adopts
    the store's DataID; an empty node starting as primary does too.
 9. **Gap check.** A replica that needs transactions the store no longer holds
-   stops replicating that table and says so.
+   stops replicating that table and says so. A node whose log ends right before
+   the transactions the store retains needs none of the deleted ones: a copy
+   taken there goes on, and one with another history is refused, because the
+   store keeps the record of that last transaction for the comparison.
 10. **Strict configuration.** An unknown role, a malformed store string, or
    `readonly=true` combined with a role stops the server at startup.
 11. **Asynchronous.** A transaction is acknowledged before it is uploaded. If
@@ -323,7 +329,9 @@ cleaner (`replication.primary.cleaner.*`) looks at the newest
 `replication.primary.cleaner.backup.window.count` checkpoints of every instance
 that recorded at least that many, and deletes a table's history up to the
 oldest of them, raising the table's first transaction in the index before it
-deletes anything. Each record names the table's history by its create timestamp,
+deletes anything. The last transaction log part before the new first transaction
+stays until the next cleaning of the table, without its WAL data, for a node that
+ends there to compare its history with (guardrail 9). Each record names the table's history by its create timestamp,
 not only by its directory: a table converted to non-WAL and back numbers its
 transactions from 1 again, and a checkpoint of the old history covers nothing of
 the new one. A history that one of those checkpoints does not hold keeps
@@ -346,6 +354,17 @@ object that an index still names. If that write fails, the run deletes nothing
 and keeps the objects in memory for the next run; a stop, a crash or a failover
 before that run leaves them in the store, named by no index and no list, and so
 does a crash between the index commit and the list write.
+
+A store that an earlier version cleaned lacks that part until its next cleaning.
+Nothing stored there tells a checkpoint copy that ends right before the retained
+transactions from a node that ends there with a history of its own: such a node
+is accepted, with an advisory in the log. A node that went on past that point
+while the store has nothing newer is refused, even if it is the store's own
+primary. So stop the primary gracefully before the upgrade, which uploads
+everything it holds, and re-seed any former primary instead of restarting it. For
+a table that existed before replication the store never holds the transactions
+before the first replicated one: a copy that differs only in those is accepted
+too, and nothing in the store could show it.
 
 ## Differences from QuestDB Enterprise
 

@@ -805,29 +805,16 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 }
                 continue;
             }
-            if (token != null) {
-                final long localTxn = engine.getTableSequencerAPI().lastTxn(token);
-                if (localTxn > t.getLastTxn()) {
-                    // the local tail goes up next, provided local history agrees with the store's
-                    try {
-                        r.checkCommonPrefix(engine, t, worker(), localTxn);
-                    } catch (ReplicationException e) {
-                        LOG.critical().$("table diverged from the object store [table=").$(token).$(", error=").$safe(e.getMessage()).I$();
-                        isPossible = false;
-                    }
-                    continue;
-                }
-            }
             long applied;
             do {
                 applied = r.replay(engine, t, worker(), null, CATCHUP_BATCH);
             } while (applied > 0 && isRunning);
             if (r.isStale()) {
                 isPossible = false;
-            } else if (!isReplayed(t, r)) {
+            } else if (!r.isCaughtUp()) {
                 // The replayer gives up on an object missing from the store only after several rounds, and
                 // reports each round before as nothing applied: that is not the same as caught up.
-                LOG.info().$("table is still behind the object store [table=").$safe(t.getTableName())
+                LOG.info().$("table is not caught up with the object store [table=").$safe(t.getTableName())
                         .$(", dirName=").$safe(t.getDirName()).$(", storeLastTxn=").$(t.getLastTxn()).I$();
                 isComplete = false;
             }
@@ -850,22 +837,13 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             }
             case INCOMPLETE -> {
                 if (isRunning) {
-                    status = "primary catching up: tables are still behind the object store; see the log";
+                    status = "primary catching up: tables are not caught up with the object store yet; see the log";
                     sleepQuietly(config.getRetryInterval());
                 }
             }
             case IMPOSSIBLE -> fence("tables could not catch up with the object store; see the log");
         }
         return false;
-    }
-
-    // whether this node holds everything the entry names, after a replay
-    private boolean isReplayed(IndexTable t, TableReplayer r) {
-        if (r.isDone()) {
-            return true;
-        }
-        final TableToken token = engine.getTableTokenByDirName(t.getDirName());
-        return token != null && engine.getTableSequencerAPI().lastTxn(token) >= t.getLastTxn();
     }
 
     /**

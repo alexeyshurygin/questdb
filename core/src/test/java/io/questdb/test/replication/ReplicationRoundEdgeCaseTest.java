@@ -325,8 +325,9 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 backup.addTable(entry(uploaded, "empty").getDirName(), entry(uploaded, "empty").getCreateTimestamp(), 0);
                 putCheckpointHistory(store, backup);
 
-                // the backup holds transactions 1..4 of "covered": its first two parts go
-                TestUtils.assertEventually(() -> Assert.assertEquals(1, countKeys(store, seqPrefix(uploaded, "covered"))), 30);
+                // The backup holds transactions 1..4 of "covered". Its first part goes, and the second one stays
+                // for the record of transaction 4.
+                TestUtils.assertEventually(() -> Assert.assertEquals(2, countKeys(store, seqPrefix(uploaded, "covered"))), 30);
                 final ReplicationIndex cleaned = readIndex(store);
                 Assert.assertEquals(5, entry(cleaned, "covered").getFirstTxn());
                 // a table the backup lacks, or holds with no transaction, keeps all of its history
@@ -385,7 +386,8 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 recordCheckpoint(node, store, dir, 5);
                 TestUtils.assertEventually(() -> {
                     Assert.assertEquals(5, liveEntry(readIndex(store), "t").getFirstTxn());
-                    Assert.assertEquals(1, countKeys(store, seq));
+                    // the parts of transaction 5 and of transaction 4, the last one before it
+                    Assert.assertEquals(2, countKeys(store, seq));
                 }, 30);
             }
         });
@@ -434,10 +436,11 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 TestUtils.assertEventually(() -> Assert.assertTrue(cutoffReads.get() >= readsAtBackup + 2), 30);
                 Assert.assertEquals(3, countKeys(store, seq));
                 Assert.assertEquals(1, entry(readIndex(store), "t").getFirstTxn());
-                // the next upload commits the batch too, and then the cleaner frees the two parts
+                // the next upload commits the batch too, and then the cleaner frees transactions 1..4: the part
+                // that ends there stays for the record of transaction 4
                 node.engine.execute("INSERT INTO t VALUES ('2024-01-06', 6)");
                 awaitUploaded(node, store, "t", 6);
-                TestUtils.assertEventually(() -> Assert.assertEquals(1, countKeys(store, seq)), 30);
+                TestUtils.assertEventually(() -> Assert.assertEquals(2, countKeys(store, seq)), 30);
                 Assert.assertEquals(5, entry(readIndex(store), "t").getFirstTxn());
             }
         });
@@ -1329,6 +1332,62 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testNodeThatDivergedRightBeforeTheRetainedHistoryIsRefused() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final java.util.function.Supplier<ReplicationConfigurationImpl> config = () -> primaryConfig()
+                    .setSequencerPartTxnCount(2)
+                    .setCleanerEnabled(true)
+                    .setCleanerInterval(20)
+                    .setCleanerBackupWindowCount(1);
+            final String dir;
+            try (Node node = newNode("p", config.get(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                dir = createUploaded(node, store, "t");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-03', 3)");
+                awaitUploaded(node, store, "t", 3);
+            }
+            // the same disk goes on twice from transaction 3: here with replication off, there as the primary
+            copyTree(nodeDir("p"), nodeDir("p-fork"));
+            final DefaultTestCairoConfiguration fork = new DefaultTestCairoConfiguration(nodeDir("p-fork") + File.separator + "db", nodeDir("p-fork"));
+            try (CairoEngine engine = new CairoEngine(fork)) {
+                engine.load();
+                engine.execute("INSERT INTO t VALUES ('2025-01-04', 40)");
+                engine.execute("INSERT INTO t VALUES ('2025-01-05', 50)");
+            }
+            try (Node node = newNode("p", config.get(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-04', 4)");
+                awaitUploaded(node, store, "t", 4);
+                recordCheckpoint(node, store, dir, 4);
+                TestUtils.assertEventually(() -> Assert.assertEquals(5, entry(readIndex(store), "t").getFirstTxn()), 30);
+            }
+            copyTree(nodeDir("p"), nodeDir("p-now"));
+            final ReplicationIndex cleaned = readIndex(store);
+            Assert.assertEquals(4, entry(cleaned, "t").getLastTxn());
+
+            // The store retains nothing before transaction 5, and the fork ends there with another transaction 4. To
+            // go on from it would put transaction 5 of one history after transaction 4 of the other.
+            copyTree(nodeDir("p-fork"), nodeDir("p"));
+            try (Node node = newNode("p", config.get(), store)) {
+                assertFenced(node, "tables could not catch up with the object store; see the log");
+            }
+            assertSameIndex(cleaned, readIndex(store));
+            // the node whose history it is goes on from the same point
+            copyTree(nodeDir("p-now"), nodeDir("p"));
+            try (Node node = newNode("p", config.get(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-05', 5)");
+                awaitUploaded(node, store, "t", 5);
+            }
+        });
+    }
+
+    @Test
     public void testNodeThatLostATableIsBehindItsOwnStore() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final MemoryObjectStore store = new MemoryObjectStore();
@@ -1656,6 +1715,98 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 b.engine.execute("INSERT INTO t VALUES ('2024-01-03', 3)");
                 awaitUploaded(b, store, "t", 3);
                 Assert.assertFalse(entry(readIndex(store), "t").isDropped());
+            }
+        });
+    }
+
+    @Test
+    public void testRestartWaitsForAMissingPartOfATransactionLogItHolds() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (Node node = newNode("p", primaryConfig().setSequencerPartTxnCount(2), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                createUploaded(node, store, "t");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitUploaded(node, store, "t", 2);
+            }
+            // The node holds as many transactions as the store. Whether they are the same ones, the store cannot
+            // say: it lost the part of the transaction log that holds them.
+            copyTree(nodeDir("p"), nodeDir("p-then"));
+            final ReplicationIndex before = readIndex(store);
+            final String partKey = StoreKeys.seqPart(entry(before, "t").getKey(), 0, before.getEpoch());
+            final byte[] part = store.getBytes(partKey);
+            Assert.assertNotNull(part);
+            store.delete(partKey);
+            final AtomicInteger requests = new AtomicInteger();
+            final AtomicBoolean isPartComing = new AtomicBoolean();
+            store.setFaultHook((op, key) -> {
+                if (op.equals("get") && key.equals(partKey) && requests.incrementAndGet() == 3 && isPartComing.get()) {
+                    store.putRaw(partKey, part);
+                }
+            });
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                assertFenced(node, "tables could not catch up with the object store; see the log");
+                Assert.assertEquals(5, requests.get());
+            }
+            assertSameIndex(before, readIndex(store));
+            // the same with a local transaction the store does not have yet; this time the part turns up
+            for (boolean isAhead : new boolean[]{false, true}) {
+                copyTree(nodeDir("p-then"), nodeDir("p"));
+                putIndex(store, before);
+                store.delete(partKey);
+                requests.set(0);
+                isPartComing.set(true);
+                if (isAhead) {
+                    final DefaultTestCairoConfiguration alone = new DefaultTestCairoConfiguration(nodeDir("p") + File.separator + "db", nodeDir("p"));
+                    try (CairoEngine engine = new CairoEngine(alone)) {
+                        engine.load();
+                        engine.execute("INSERT INTO t VALUES ('2024-01-03', 3)");
+                    }
+                }
+                try (Node node = newNode("p", primaryConfig(), store)) {
+                    node.service.start();
+                    awaitRole(node, EngineRole.PRIMARY);
+                    Assert.assertTrue(String.valueOf(requests.get()), requests.get() >= 3);
+                    awaitUploaded(node, store, "t", isAhead ? 3 : 2);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRestartWaitsUntilTheTailRepairIsDecided() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final String dir;
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                dir = createUploaded(node, store, "t");
+            }
+            final ReplicationIndex before = readIndex(store);
+            // The coordinator cannot see the table's _txn file, which tells what the table applied. Until it can,
+            // it does not know which WAL data to write again from the store.
+            final AtomicBoolean isTxnHidden = new AtomicBoolean(true);
+            final CountDownLatch looks = new CountDownLatch(3);
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public boolean exists(LPSZ path) {
+                    if (isTxnHidden.get() && COORDINATOR_THREAD.equals(Thread.currentThread().getName())
+                            && Utf8s.containsAscii(path, '/' + dir + '/') && Utf8s.endsWithAscii(path, "/_txn")) {
+                        looks.countDown();
+                        return false;
+                    }
+                    return super.exists(path);
+                }
+            };
+            try (Node node = newNode("p", primaryConfig(), store, ff, false)) {
+                node.service.start();
+                Assert.assertTrue("the node did not look again", looks.await(30, TimeUnit.SECONDS));
+                Assert.assertEquals(EngineRole.PRIMARY_CATCHUP, node.engine.getRole());
+                assertSameIndex(before, readIndex(store));
+                isTxnHidden.set(false);
+                awaitRole(node, EngineRole.PRIMARY);
             }
         });
     }

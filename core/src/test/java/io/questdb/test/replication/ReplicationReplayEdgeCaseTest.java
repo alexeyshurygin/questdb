@@ -738,6 +738,110 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testReplayComparesTheTransactionBeforeTheRetainedOnes() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String a = newDir("retained-a");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            try (ReplicatedCairoEngine primary = newEngine(a, ReplicationRole.PRIMARY);
+                 ReplicationWorker pw = worker(store, primary, a)) {
+                primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                for (int i = 1; i <= 3; i++) {
+                    primary.execute("INSERT INTO t VALUES ('2024-01-0" + i + "', " + i + ')');
+                }
+                primary.releaseAllWalWriters();
+                // Two nodes leave the primary's history after transaction 3: one ends at the transaction before
+                // the ones the store will retain, the other one past it.
+                final String forkAt4 = copyNode(a, "retained-fork-4");
+                insertWithoutReplication(forkAt4, "INSERT INTO t VALUES ('2025-01-04', 40)");
+                final String forkAt5 = copyNode(a, "retained-fork-5");
+                insertWithoutReplication(forkAt5, "INSERT INTO t VALUES ('2025-01-04', 40)", "INSERT INTO t VALUES ('2025-01-05', 50)");
+                // and two nodes are checkpoint copies taken at transaction 4
+                primary.execute("INSERT INTO t VALUES ('2024-01-04', 4)");
+                primary.releaseAllWalWriters();
+                final String copy = copyNode(a, "retained-copy");
+                final String otherCopy = copyNode(a, "retained-other-copy");
+
+                final TableToken token = primary.verifyTableName("t");
+                final TableUploader u = new TableUploader(token, new IndexTable().of(token.getTableId(), createTimestamp(primary, token), token.getDirName(),
+                        "t", IndexTable.KIND_TABLE, 2), false);
+                Assert.assertEquals(4, u.upload(primary, pw, EPOCH, 4, 100));
+                u.onCommitted();
+                // a table that existed before replication and has not changed since: the store never held a transaction of it
+                final IndexTable neverUploaded = new IndexTable().of(token.getTableId(), u.getEntry().getCreateTimestamp(), token.getDirName(), "t",
+                        IndexTable.KIND_TABLE, 2);
+                neverUploaded.setFirstTxn(5);
+                neverUploaded.setLastTxn(4);
+                // the cleaner frees transactions 1 to 4 and keeps the record of the last of them
+                final String key = u.getEntry().getKey();
+                final WalCleaner.TablePlan plan = new WalCleaner(new ReplicationConfigurationImpl(), store).planTable(u.getEntry(), 4, pw);
+                Assert.assertNotNull(plan);
+                for (String k : plan.getKeys()) {
+                    store.delete(k);
+                }
+                Assert.assertEquals(5, plan.getNewFirstTxn());
+                u.getEntry().setFirstTxn(5);
+                final String part1 = StoreKeys.seqPart(key, 1, EPOCH);
+                Assert.assertEquals(List.of(part1), store.keys(k -> k.contains("/seq/")));
+                Assert.assertEquals(List.of(), store.keys(k -> k.contains("/wal/")));
+                final IndexTable lastIs4 = copy(u.getEntry());
+                primary.execute("INSERT INTO t VALUES ('2024-01-05', 5)");
+                Assert.assertEquals(1, u.upload(primary, pw, EPOCH, 5, 100));
+                u.onCommitted();
+                final IndexTable lastIs5 = copy(u.getEntry());
+
+                for (String fork : new String[]{forkAt4, forkAt5}) {
+                    try (ReplicatedCairoEngine node = newEngine(fork, ReplicationRole.REPLICA); ReplicationWorker w = worker(store, node, fork)) {
+                        final long local = node.getTableSequencerAPI().lastTxn(node.verifyTableName("t"));
+                        Assert.assertEquals(fork.equals(forkAt4) ? 4 : 5, local);
+                        for (IndexTable stored : new IndexTable[]{lastIs4, lastIs5}) {
+                            final TableReplayer r = new TableReplayer(key);
+                            Assert.assertEquals(0, r.replay(node, stored, w, null, 100));
+                            Assert.assertFalse(r.isCaughtUp());
+                            Assert.assertNotNull(r.getStaleReason());
+                            TestUtils.assertContains(r.getStaleReason(), "local history differs from the object store [table=t, txn="
+                                    + Math.min(local, stored.getLastTxn()) + ", ");
+                        }
+                        Assert.assertEquals(local, node.getTableSequencerAPI().lastTxn(node.verifyTableName("t")));
+                        // with no record in the store, before or after, there is nothing to compare
+                        final TableReplayer r = new TableReplayer(key);
+                        Assert.assertEquals(0, r.replay(node, neverUploaded, w, null, 100));
+                        Assert.assertTrue(r.isCaughtUp());
+                        Assert.assertNull(r.getStaleReason());
+                    }
+                }
+                try (ReplicatedCairoEngine node = newEngine(copy, ReplicationRole.REPLICA); ReplicationWorker w = worker(store, node, copy)) {
+                    final TableReplayer r = new TableReplayer(key);
+                    Assert.assertEquals(0, r.replay(node, lastIs4, w, null, 100));
+                    Assert.assertNull(r.getStaleReason());
+                    Assert.assertEquals(1, r.replay(node, lastIs5, w, null, 100));
+                    Assert.assertNull(r.getStaleReason());
+                }
+
+                // A store that an earlier version cleaned lacks the record. A node that ends right before the
+                // retained transactions passes, because nothing stored tells a checkpoint copy from another
+                // history; one that goes past them is refused.
+                store.delete(part1);
+                try (ReplicatedCairoEngine node = newEngine(otherCopy, ReplicationRole.REPLICA); ReplicationWorker w = worker(store, node, otherCopy)) {
+                    final TableReplayer r = new TableReplayer(key);
+                    Assert.assertEquals(0, r.replay(node, lastIs4, w, null, 100));
+                    Assert.assertEquals(1, r.replay(node, lastIs5, w, null, 100));
+                    Assert.assertNull(r.getStaleReason());
+                }
+                try (ReplicatedCairoEngine node = newEngine(forkAt5, ReplicationRole.REPLICA); ReplicationWorker w = worker(store, node, forkAt5)) {
+                    final TableReplayer r = new TableReplayer(key);
+                    for (int i = 0; i < 5; i++) {
+                        Assert.assertNull(r.getStaleReason());
+                        Assert.assertEquals(0, r.replay(node, lastIs4, w, null, 100));
+                    }
+                    Assert.assertNotNull(r.getStaleReason());
+                    TestUtils.assertContains(r.getStaleReason(), "the object store retains no transaction that this node holds too, and nothing proves that"
+                            + " the ones this node has past it continue the same history [table=t, local=5, storeFirst=5, storeLastTxn=4]");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testReplayRefusesAHistoryThatIsNotTheLocalTables() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String a = newDir("history-a");
@@ -1382,6 +1486,35 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testUploaderPinsThePartOfItsLastCommittedTransaction() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String a = newDir("uploader-pin-of-last");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final NodeConfiguration configuration = new NodeConfiguration(a);
+            configuration.seqPartTxnCount = 2;
+            try (ReplicatedCairoEngine primary = newEngine(configuration, ReplicationRole.PRIMARY);
+                 ReplicationWorker pw = worker(store, primary, a)) {
+                primary.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                for (int i = 1; i <= 4; i++) {
+                    primary.execute("INSERT INTO t VALUES ('2024-01-0" + i + "', " + i + ')');
+                }
+                final TableToken token = primary.verifyTableName("t");
+                final TableUploader u = new TableUploader(token, new IndexTable().of(token.getTableId(), 7, token.getDirName(), "t",
+                        IndexTable.KIND_TABLE, 100), false);
+                // the next start compares the last transaction the store holds with the local one
+                final boolean[][] pinned = {{true, true, true}, {true, true, true}, {false, true, true}, {false, true, true}};
+                for (int txn = 1; txn <= 4; txn++) {
+                    Assert.assertEquals(1, u.upload(primary, pw, EPOCH, txn, 100));
+                    u.onCommitted();
+                    for (int part = 0; part < 3; part++) {
+                        Assert.assertEquals("txn=" + txn + ", part=" + part, pinned[txn - 1][part], u.isSeqPartPinned(part));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testUploaderRefusesWhatItCannotContinue() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String a = newDir("uploader-refusals");
@@ -1441,7 +1574,8 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
                 final WalCleaner.TablePlan unnamed = cleaner.planTable(entry, 2, pw);
                 Assert.assertNotNull(unnamed);
                 Assert.assertEquals(3, unnamed.getNewFirstTxn());
-                Assert.assertEquals(List.of(part0), unnamed.getKeys());
+                // and the part stays: it holds the record of the last transaction before the new first one
+                Assert.assertEquals(List.of(), unnamed.getKeys());
 
                 // nor does a part the store lost: the first transaction still moves past it
                 store.delete(part0);
@@ -1576,6 +1710,29 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
     }
 
     // the record of a data transaction in the event file: its header and the row range and timestamps
+    // a copy of a stopped or idle node's directory
+    private static String copyNode(String from, String name) throws Exception {
+        final String to = newDir(name);
+        final java.nio.file.Path src = Paths.get(from);
+        try (java.util.stream.Stream<java.nio.file.Path> files = Files.walk(src)) {
+            for (java.nio.file.Path f : (Iterable<java.nio.file.Path>) files::iterator) {
+                final java.nio.file.Path target = Paths.get(to).resolve(src.relativize(f).toString());
+                if (Files.isDirectory(f)) {
+                    Files.createDirectories(target);
+                } else {
+                    Files.copy(f, target);
+                }
+            }
+        }
+        return to;
+    }
+
+    private static long createTimestamp(ReplicatedCairoEngine engine, TableToken token) {
+        try (TxnLogReader reader = new TxnLogReader(FilesFacadeImpl.INSTANCE)) {
+            return reader.of(engine.getConfiguration().getDbRoot(), token.getDirName()).getCreateTimestamp();
+        }
+    }
+
     private static byte[] dataRecord(long startRow, long endRow) {
         final ByteBuffer b = ByteBuffer.allocate(45).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(0, 45).putLong(4, 0).put(12, WalTxnType.DATA);
@@ -1635,6 +1792,16 @@ public class ReplicationReplayEdgeCaseTest extends AbstractTest {
 
     // hooks a replication service into the engine before the engine completes its initialization, as the
     // server does
+    // a stopped node goes on alone
+    private static void insertWithoutReplication(String dir, String... inserts) throws Exception {
+        try (CairoEngine engine = new CairoEngine(new NodeConfiguration(dir))) {
+            engine.load();
+            for (String insert : inserts) {
+                engine.execute(insert);
+            }
+        }
+    }
+
     private static ReplicationService installService(ReplicatedCairoEngine engine, MemoryObjectStore store) {
         final ReplicationService service = new ReplicationService(engine, store);
         try {

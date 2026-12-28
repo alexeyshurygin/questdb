@@ -781,7 +781,8 @@ public class ReplicaApplyTest extends AbstractTest {
                 final WalCleaner.TablePlan plan = cleaner.planTable(entry, 2, pw);
                 Assert.assertNotNull(plan);
                 Assert.assertEquals(3, plan.getNewFirstTxn());
-                Assert.assertTrue(plan.getKeys().contains(StoreKeys.seqPart(entry.getKey(), 0, EPOCH)));
+                // its record of txn 2 stays, for a node to compare its last transaction with; the parts before it go
+                Assert.assertFalse(plan.getKeys().contains(StoreKeys.seqPart(entry.getKey(), 0, EPOCH)));
                 Assert.assertFalse(plan.getKeys().contains(StoreKeys.seqPart(entry.getKey(), 1, EPOCH)));
                 Assert.assertFalse(plan.getKeys().contains(seq + "stray"));
                 Assert.assertFalse(plan.getKeys().contains(seq + "x.1"));
@@ -798,6 +799,17 @@ public class ReplicaApplyTest extends AbstractTest {
                     }
                 }
                 Assert.assertTrue(deltas > 0);
+                // the next plan frees the part the one before it kept, in every epoch's copy
+                final IndexTable longer = copy(entry);
+                longer.setFirstTxn(3);
+                longer.setLastTxn(5);
+                store.putRaw(StoreKeys.seqPart(entry.getKey(), 0, EPOCH + 1), new byte[]{1});
+                final WalCleaner.TablePlan next = cleaner.planTable(longer, 5, pw);
+                Assert.assertNotNull(next);
+                Assert.assertEquals(5, next.getNewFirstTxn());
+                Assert.assertTrue(next.getKeys().contains(StoreKeys.seqPart(entry.getKey(), 0, EPOCH)));
+                Assert.assertTrue(next.getKeys().contains(StoreKeys.seqPart(entry.getKey(), 0, EPOCH + 1)));
+                Assert.assertFalse(next.getKeys().contains(StoreKeys.seqPart(entry.getKey(), 1, EPOCH)));
                 // an already cleaned table, and one whose parts no epoch names, plan nothing more
                 final IndexTable cleaned = copy(entry);
                 cleaned.setFirstTxn(3);

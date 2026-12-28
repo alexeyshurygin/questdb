@@ -90,10 +90,11 @@ public class ReplicationFaultTest extends AbstractReplicationTest {
                         java.nio.file.Paths.get(storeRoot, "_checkpoints", primary.getReplicationService().getInstanceId()))), 30);
                 TestUtils.assertEventually(() -> Assert.assertTrue(historyFailures.get() < 0 && listFailures.get() < 0), 30);
                 final String key = primary.getEngine().getTableTokenIfExists("t").getTableId() + "_";
-                // the checkpoint at txn 6 frees all three 2-txn parts; the next upload starts part 3
-                TestUtils.assertEventually(() -> Assert.assertEquals(0, seqParts(key)), 30);
-                primary.execute("INSERT INTO t VALUES ('2024-01-09', 9)");
+                // the checkpoint at txn 6 frees all three 2-txn parts but the last, which stays for the record of
+                // txn 6; the next upload starts part 3
                 TestUtils.assertEventually(() -> Assert.assertEquals(1, seqParts(key)), 30);
+                primary.execute("INSERT INTO t VALUES ('2024-01-09', 9)");
+                TestUtils.assertEventually(() -> Assert.assertEquals(2, seqParts(key)), 30);
             }
         });
     }
@@ -203,7 +204,8 @@ public class ReplicationFaultTest extends AbstractReplicationTest {
                 // one checkpoint, however many attempts it took to store it
                 TestUtils.assertEventually(() -> Assert.assertEquals(1, readCheckpointHistory(instanceId).getCheckpoints().size()), 30);
 
-                // the cleaner waits for a second checkpoint: with it, txns 1..4 of the older one go
+                // the cleaner waits for a second checkpoint: with it, txns 1..4 of the older one go, except the
+                // part that holds the record of txn 4
                 for (int i = 5; i <= 8; i++) {
                     primary.execute("INSERT INTO t VALUES ('2024-01-0" + i + "', " + i + ')');
                 }
@@ -212,7 +214,7 @@ public class ReplicationFaultTest extends AbstractReplicationTest {
                 primary.execute("CHECKPOINT CREATE");
                 primary.execute("CHECKPOINT RELEASE");
                 TestUtils.assertEventually(() -> Assert.assertEquals(2, readCheckpointHistory(instanceId).getCheckpoints().size()), 30);
-                TestUtils.assertEventually(() -> Assert.assertEquals(2, seqParts(key)), 30);
+                TestUtils.assertEventually(() -> Assert.assertEquals(3, seqParts(key)), 30);
             }
         });
     }

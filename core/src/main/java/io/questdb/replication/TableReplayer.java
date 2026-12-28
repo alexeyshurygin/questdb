@@ -67,6 +67,8 @@ public class TableReplayer {
     private final String tableKey;
     // the unapplied tail was written again from the store after this start
     private boolean isTailRepaired;
+    // the last replay checked this node's history and left nothing to do
+    private boolean isCaughtUp;
     private TxnPart cachedPart;
     private long cachedPartEpoch = -1;
     private static final int MAX_MISSING_ROUNDS = 5;
@@ -108,6 +110,16 @@ public class TableReplayer {
     }
 
     /**
+     * True when the last replay found that this node holds every transaction the index entry names, that
+     * its history is the store's, and that the WAL data of what the table has not applied is whole. Equal
+     * transaction counts alone do not say that: an object that was missing, or a repair that could not
+     * start, ends a replay early too.
+     */
+    public boolean isCaughtUp() {
+        return isDone || isCaughtUp;
+    }
+
+    /**
      * True once a replicated drop was applied: nothing more will ever arrive for the table.
      */
     public boolean isDone() {
@@ -138,6 +150,7 @@ public class TableReplayer {
             @Nullable ReplicaSegmentPins pins,
             long maxTxnCount
     ) {
+        isCaughtUp = false;
         if (isDone || staleReason != null) {
             return 0;
         }
@@ -209,14 +222,40 @@ public class TableReplayer {
     /**
      * Verifies that this node's last transaction that the store also holds is the same transaction in
      * both: equal WAL coordinates, structure version, commit timestamp and change.
+     * <p>
+     * That can be the one right before the transactions the store retains, when this node ends there or the
+     * store does. The cleaner keeps its record for this check. Two kinds of store lack it:
+     * <ul>
+     *     <li>The table existed before replication, and nobody ever uploaded a transaction that this node
+     *     holds too: there is nothing to compare.</li>
+     *     <li>A version that did not keep the record cleaned the store. A node that ends at that transaction
+     *     may be a checkpoint copy or have a history of its own, and nothing stored tells the two apart, so it
+     *     passes. A node that went on past it is refused.</li>
+     * </ul>
      */
     void checkCommonPrefix(ReplicatedCairoEngine engine, IndexTable entry, ReplicationWorker worker, long local) {
         final long txn = Math.min(local, entry.getLastTxn());
-        if (txn < entry.getFirstTxn() || txn < 1) {
+        final boolean isRetained = txn >= entry.getFirstTxn();
+        if (txn < 1 || local < entry.getFirstTxn() - 1 || !isRetained && !wasUploaded(entry, txn)) {
             return;
         }
         final long partNo = IndexTable.partOf(txn, entry.getPartTxnCount());
-        final TxnPart p = loadPart(entry, worker, partNo, entry.getAuthoritativeEpoch(partNo), txn);
+        final TxnPart p;
+        try {
+            p = loadPart(entry, worker, partNo, entry.getAuthoritativeEpoch(partNo), txn);
+        } catch (ReplicationException e) {
+            if (isRetained || e.getKind() != ReplicationException.Kind.MISSING) {
+                throw e;
+            }
+            if (local > txn) {
+                throw ReplicationException.missing("the object store retains no transaction that this node holds too, and nothing proves that the ones"
+                        + " this node has past it continue the same history [table=" + entry.getTableName() + ", local=" + local
+                        + ", storeFirst=" + entry.getFirstTxn() + ", storeLastTxn=" + entry.getLastTxn() + "]; bootstrap this node from a checkpoint copy");
+            }
+            LOG.advisory().$("the object store lacks the record of this node's last transaction, taking the node for a copy of the primary [table=")
+                    .$safe(entry.getTableName()).$(", txn=").$(txn).I$();
+            return;
+        }
         final TxnRecord stored = p.getRecord(txn);
         final TxnRecord localRecord = new TxnRecord();
         // by the entry's directory: the service calls this before the first replay resolved the token
@@ -234,6 +273,11 @@ public class TableReplayer {
 
     private static ReplicationException corruptDelta(String key, NativeReader.CorruptObjectException e) {
         return ReplicationException.corrupt("corrupt WAL delta [key=" + key + ", error=" + e.getMessage() + ']');
+    }
+
+    // whether some primary uploaded the transaction, even if the cleaner removed it since
+    private static boolean wasUploaded(IndexTable entry, long txn) {
+        return entry.getEpochStarts().size() > 0 && entry.getEpochStarts().getQuick(1) <= txn;
     }
 
     private String entry(TableToken t) {
@@ -348,6 +392,7 @@ public class TableReplayer {
         }
         if (local >= entry.getLastTxn()) {
             // ahead of the store, as a copy taken before the primary uploaded is: wait for the store
+            isCaughtUp = true;
             return 0;
         }
         // The engine resolves the mode. A replica does not flush what it replays: the object store is its
@@ -399,6 +444,7 @@ public class TableReplayer {
         if (applied > 0 && !isDone) {
             engine.getRecentWriteTracker().recordReplicaDownload(token, local, clock.getTicks(), rows, local < entry.getLastTxn());
         }
+        isCaughtUp = local >= entry.getLastTxn();
         return applied;
     }
 
@@ -423,9 +469,13 @@ public class TableReplayer {
             @Nullable ReplicaSegmentPins pins,
             long common
     ) {
+        if (common < entry.getFirstTxn()) {
+            return true;
+        }
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
         final long appliedTxn = tracker.isInitialised() ? tracker.getWriterTxn() : readAppliedTxn(engine);
         if (appliedTxn < 0) {
+            LOG.info().$("cannot tell yet what the table applied, will retry [table=").$(token).I$();
             return false;
         }
         final long from = Math.max(appliedTxn + 1, entry.getFirstTxn());
