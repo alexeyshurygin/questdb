@@ -58,15 +58,16 @@ public class TlsFactoryProviderFactory implements FactoryProviderFactory {
             ServerConfiguration configuration, CairoEngine engine, FreeOnExit freeOnExit
     ) {
         final var delegate = new FactoryProviderImpl(configuration);
-        final var httpFactory = createSocketFactory(httpTlsConfig);
-        final var httpMinFactory = createSocketFactory(httpMinTlsConfig);
-        final var lineFactory = createSocketFactory(lineTcpTlsConfig);
-        final var pgFactory = createSocketFactory(pgTlsConfig);
+        final var httpFactory = createSocketFactory(httpTlsConfig, configuration.getHttpServerConfiguration().isEnabled());
+        final var httpMinFactory = createSocketFactory(httpMinTlsConfig, configuration.getHttpMinServerConfiguration().isEnabled());
+        final var lineFactory = createSocketFactory(lineTcpTlsConfig, configuration.getLineTcpReceiverConfiguration().isEnabled());
+        final var pgFactory = createSocketFactory(pgTlsConfig, configuration.getPGWireConfiguration().isEnabled());
         return new TlsFactoryProvider(delegate, httpFactory, httpMinFactory, lineFactory, pgFactory);
     }
 
-    private static SocketFactory createSocketFactory(ServerTlsConfiguration tls) {
-        if (!tls.isEnabled()) {
+    private static SocketFactory createSocketFactory(ServerTlsConfiguration tls, boolean isListenerEnabled) {
+        // a listener that is off opens no port, and ServerTlsConfiguration does not check its certificate
+        if (!tls.isEnabled() || !isListenerEnabled) {
             return PlainSocketFactory.INSTANCE;
         }
         try {

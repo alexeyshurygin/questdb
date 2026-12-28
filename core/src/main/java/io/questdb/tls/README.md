@@ -73,6 +73,35 @@ When a per-protocol property is not set, the global value is used as fallback.
 Setting `pg.tls.enabled=false` while `tls.enabled=true` disables TLS for
 PostgreSQL wire protocol only.
 
+The global paths are only defaults: the server starts when each protocol with TLS
+ends up with a certificate and a key, its own or the global ones. A server where
+every protocol has its own needs no global paths:
+
+```properties
+tls.enabled=true
+http.tls.cert.path=/path/to/http.crt
+http.tls.private.key.path=/path/to/http.key
+http.min.tls.cert.path=/path/to/http-min.crt
+http.min.tls.private.key.path=/path/to/http-min.key
+line.tcp.tls.cert.path=/path/to/ilp.crt
+line.tcp.tls.private.key.path=/path/to/ilp.key
+pg.tls.cert.path=/path/to/pg.crt
+pg.tls.private.key.path=/path/to/pg.key
+```
+
+- When a protocol has no certificate or key, startup fails with a message that
+  names its own property and the global one. A file that does not exist or cannot
+  be read is reported under the property that set its path.
+- A protocol that is off (`http.enabled=false`, `http.min.enabled=false`,
+  `line.tcp.enabled=false` or `pg.enabled=false`) opens no port and needs neither.
+- The certificate and the key fall back separately. A protocol that sets only its
+  certificate uses the global key, so the certificate must be issued for that key.
+  The server does not compare the two at startup: when they do not match, TLS
+  handshakes on that protocol fail.
+- An empty value counts as set: `pg.tls.cert.path=` does not fall back to
+  `tls.cert.path`.
+- Relative paths start at the server's root directory (`-d`).
+
 ## Host names over HTTPS
 
 Since QuestDB 10.4.0, an HTTP server without authentication answers only

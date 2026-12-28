@@ -74,13 +74,26 @@ public class TlsStartupGuardTest {
                 props.setProperty(prefix + "tls.enabled", "true");
                 props.setProperty(prefix + "tls.cert.path", certPath);
                 props.setProperty(prefix + "tls.private.key.path", keyPath);
-                try {
-                    new PropServerConfiguration(root, props, null, LOG, new BuildInformationHolder());
-                    fail("expected ServerConfigurationException for " + prefix);
-                } catch (ServerConfigurationException e) {
-                    TestUtils.assertContains(e.getMessage(), "Use io.questdb.tls.TlsServerMain as the entry point.");
-                }
+                assertGuardRefuses(props);
+                // the guard refuses the TLS setting also while the listener is off
+                props.setProperty(prefix + "enabled", "false");
+                assertGuardRefuses(props);
+                props.remove(prefix + "tls.cert.path");
+                props.remove(prefix + "tls.private.key.path");
+                assertGuardRefuses(props);
             }
+        });
+    }
+
+    @Test
+    public void testGlobalSwitchTriggersGuardWithoutTlsListeners() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final var props = new Properties();
+            props.setProperty("tls.enabled", "true");
+            for (String prefix : new String[]{"http.min.", "line.tcp.", "pg.", "http."}) {
+                props.setProperty(prefix + "tls.enabled", "false");
+            }
+            assertGuardRefuses(props);
         });
     }
 
@@ -128,5 +141,13 @@ public class TlsStartupGuardTest {
                 );
             }
         });
+    }
+
+    private static void assertGuardRefuses(Properties props) {
+        final var e = assertThrows(
+                ServerConfigurationException.class,
+                () -> new PropServerConfiguration(root, props, null, LOG, new BuildInformationHolder())
+        );
+        assertEquals("TLS is enabled but server was started without TLS support. Use io.questdb.tls.TlsServerMain as the entry point.", e.getMessage());
     }
 }

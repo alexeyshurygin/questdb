@@ -41,14 +41,17 @@ import org.junit.Test;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -57,6 +60,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Starts a real server through {@link TlsBootstrapConfiguration}, the way {@code TlsServerMain} does, and talks to
@@ -78,22 +82,9 @@ public class TlsServerTest extends AbstractBootstrapTest {
     public static void setUpStatic() throws Exception {
         AbstractBootstrapTest.setUpStatic();
         final var certDir = temp.newFolder("tls-certs");
-        final var certFile = new File(certDir, "server.crt");
-        final var keyFile = new File(certDir, "server.key");
-        try {
-            final var proc = new ProcessBuilder(
-                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
-                    "-keyout", keyFile.getAbsolutePath(),
-                    "-out", certFile.getAbsolutePath(),
-                    "-days", "1", "-nodes",
-                    "-subj", "/CN=localhost"
-            ).redirectErrorStream(true).start();
-            opensslAvailable = proc.waitFor() == 0;
-        } catch (Exception e) {
-            opensslAvailable = false;
-        }
-        certPath = certFile.getAbsolutePath();
-        keyPath = keyFile.getAbsolutePath();
+        certPath = new File(certDir, "server.crt").getAbsolutePath();
+        keyPath = new File(certDir, "server.key").getAbsolutePath();
+        opensslAvailable = generateCertificate("localhost", certPath, "-newkey", "rsa:2048", "-keyout", keyPath);
     }
 
     @Override
@@ -118,6 +109,38 @@ public class TlsServerTest extends AbstractBootstrapTest {
                 "cairo.wal.enabled.default=true"
         );
         dbPath.parent().$();
+    }
+
+    @Test
+    public void testEachListenerServesItsOwnCertificate() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        // a certificate and a key for each listener, and no global ones
+        final var certDir = temp.newFolder("tls-listener-certs");
+        final var settings = new ArrayList<String>();
+        settings.add("tls.enabled=true");
+        settings.add("shared.network.worker.count=1");
+        for (String listener : new String[]{"http", "http.min", "line.tcp", "pg"}) {
+            final var listenerCertPath = new File(certDir, listener + ".crt").getAbsolutePath();
+            final var listenerKeyPath = new File(certDir, listener + ".key").getAbsolutePath();
+            Assert.assertTrue(generateCertificate(listener + ".test", listenerCertPath, "-newkey", "rsa:2048", "-keyout", listenerKeyPath));
+            settings.add(listener + ".tls.cert.path=" + listenerCertPath);
+            settings.add(listener + ".tls.private.key.path=" + listenerKeyPath);
+        }
+        writeConfiguration(settings.toArray(new String[0]));
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startTlsServer()) {
+                Assert.assertEquals(readCertificate(new File(certDir, "http.crt").getAbsolutePath()), servedCertificate(httpPort));
+                Assert.assertEquals(readCertificate(new File(certDir, "http.min.crt").getAbsolutePath()), servedCertificate(httpMinPort));
+                Assert.assertEquals(readCertificate(new File(certDir, "line.tcp.crt").getAbsolutePath()), servedCertificate(ilpPort));
+                Assert.assertEquals(readCertificate(new File(certDir, "pg.crt").getAbsolutePath()), servedCertificate(pgPort));
+                // the listeners serve real clients too
+                try (Sender sender = Sender.fromConfig("tcps::addr=127.0.0.1:" + ilpPort + ";tls_verify=unsafe_off;")) {
+                    writeRows(sender, "own_certs");
+                }
+                awaitCount("own_certs", 10);
+                TestUtils.assertContains(httpsGet("/exec?query=SELECT%20count()%20FROM%20own_certs"), "\"dataset\":[[10]]");
+            }
+        });
     }
 
     @Test
@@ -196,6 +219,53 @@ public class TlsServerTest extends AbstractBootstrapTest {
                     writeRows(sender, "ilp_tcps");
                 }
                 awaitCount("ilp_tcps", 10);
+            }
+        });
+    }
+
+    @Test
+    public void testListenerThatIsOffNeedsNoCertificate() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        // TLS for every listener, certificates for the two that are on, and no global ones
+        writeConfiguration(
+                "tls.enabled=true",
+                "http.tls.cert.path=" + certPath,
+                "http.tls.private.key.path=" + keyPath,
+                "http.min.enabled=false",
+                "line.tcp.enabled=false",
+                "pg.tls.cert.path=" + certPath,
+                "pg.tls.private.key.path=" + keyPath,
+                "shared.network.worker.count=1"
+        );
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startTlsServer()) {
+                TestUtils.assertContains(httpsGet("/exec?query=SELECT%2042"), "\"dataset\":[[42]]");
+                Assert.assertEquals(readCertificate(certPath), servedCertificate(pgPort));
+                // the listeners that are off have no port, neither a TLS one nor a plaintext one
+                for (int port : new int[]{httpMinPort, ilpPort}) {
+                    Assert.assertThrows(java.net.ConnectException.class, () -> new java.net.Socket("127.0.0.1", port).close());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOwnCertificateWithInheritedKey() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        // PGWire has a certificate of its own, issued for the global key; the other listeners use the global pair
+        final var pgCertPath = new File(temp.newFolder("tls-inherited-key"), "pg.crt").getAbsolutePath();
+        Assert.assertTrue(generateCertificate("pg.test", pgCertPath, "-new", "-key", keyPath));
+        writeConfiguration(
+                "tls.enabled=true",
+                "tls.cert.path=" + certPath,
+                "tls.private.key.path=" + keyPath,
+                "pg.tls.cert.path=" + pgCertPath,
+                "shared.network.worker.count=1"
+        );
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startTlsServer()) {
+                Assert.assertEquals(readCertificate(pgCertPath), servedCertificate(pgPort));
+                Assert.assertEquals(readCertificate(certPath), servedCertificate(httpPort));
             }
         });
     }
@@ -518,6 +588,21 @@ public class TlsServerTest extends AbstractBootstrapTest {
         }
     }
 
+    /**
+     * Writes a self-signed certificate for the given common name. The arguments say which key it is for: a new
+     * one, written to a file, or an existing one.
+     */
+    private static boolean generateCertificate(String commonName, String certPath, String... keyArgs) {
+        final var command = new ArrayList<>(List.of("openssl", "req", "-x509"));
+        command.addAll(List.of(keyArgs));
+        command.addAll(List.of("-out", certPath, "-days", "1", "-nodes", "-subj", "/CN=" + commonName));
+        try {
+            return new ProcessBuilder(command).redirectErrorStream(true).start().waitFor() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static String httpsGet(String pathAndQuery) throws Exception {
         final var connection = (HttpsURLConnection) URI.create("https://127.0.0.1:" + httpPort + pathAndQuery).toURL().openConnection();
         try {
@@ -582,6 +667,31 @@ public class TlsServerTest extends AbstractBootstrapTest {
                 line.append((char) b);
             }
             return line.toString();
+        }
+    }
+
+    private static X509Certificate readCertificate(String path) throws Exception {
+        try (InputStream in = new FileInputStream(path)) {
+            return (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(in);
+        }
+    }
+
+    /**
+     * Completes a TLS handshake on one of the server's ports and returns the certificate the server presents.
+     */
+    private static X509Certificate servedCertificate(int port) throws Exception {
+        try (var plain = new java.net.Socket("127.0.0.1", port)) {
+            plain.setSoTimeout(10_000);
+            if (port == pgPort) {
+                // PGWire starts in plaintext: the client asks for TLS and the server agrees with an 'S'
+                plain.getOutputStream().write(new byte[]{0, 0, 0, 8, 0x04, (byte) 0xd2, 0x16, 0x2f});
+                plain.getOutputStream().flush();
+                Assert.assertEquals('S', plain.getInputStream().read());
+            }
+            try (var tls = (SSLSocket) trustAllContext().getSocketFactory().createSocket(plain, "127.0.0.1", port, true)) {
+                tls.startHandshake();
+                return (X509Certificate) tls.getSession().getPeerCertificates()[0];
+            }
         }
     }
 

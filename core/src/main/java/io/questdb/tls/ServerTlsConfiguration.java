@@ -25,6 +25,7 @@
 package io.questdb.tls;
 
 import io.questdb.ConfigPropertyKey;
+import io.questdb.PropertyKey;
 import io.questdb.ServerConfigurationException;
 import org.jetbrains.annotations.Nullable;
 
@@ -45,34 +46,55 @@ public class ServerTlsConfiguration {
         this.privateKeyPath = privateKeyPath;
     }
 
+    /**
+     * Reads the TLS settings of one listener on top of the global ones and checks that the certificate and the
+     * key it ends up with, its own or inherited, are usable. A listener that is off opens no port, so it needs
+     * neither: its configuration keeps the TLS switch, with paths nobody checked.
+     */
     public static ServerTlsConfiguration parse(
             Properties properties,
             @Nullable Map<String, String> env,
             String rootDir,
+            ConfigPropertyKey listenerKey,
             ConfigPropertyKey enabledKey,
             ConfigPropertyKey certKey,
             ConfigPropertyKey keyKey,
-            ServerTlsConfiguration fallback,
+            ServerTlsConfiguration global,
             GetStringFn getString
     ) throws ServerConfigurationException {
         final var enabledStr = getString.get(properties, env, enabledKey, null);
-        final var enabled = enabledStr != null ? Boolean.parseBoolean(enabledStr) : fallback.isEnabled();
-        final var certPath = getString.get(properties, env, certKey, fallback.getCertPath());
-        final var keyPath = getString.get(properties, env, keyKey, fallback.getPrivateKeyPath());
-        if (!enabled) {
-            return new ServerTlsConfiguration(false, certPath, keyPath);
+        final var enabled = enabledStr != null ? Boolean.parseBoolean(enabledStr) : global.isEnabled();
+        final var ownCertPath = getString.get(properties, env, certKey, null);
+        final var ownKeyPath = getString.get(properties, env, keyKey, null);
+        // passing the inherited path as the default makes SHOW PARAMETERS list it under the listener's property
+        final var certPath = ownCertPath != null ? ownCertPath : getString.get(properties, env, certKey, global.getCertPath());
+        final var keyPath = ownKeyPath != null ? ownKeyPath : getString.get(properties, env, keyKey, global.getPrivateKeyPath());
+        if (!enabled || !Boolean.parseBoolean(getString.get(properties, env, listenerKey, "true"))) {
+            return new ServerTlsConfiguration(enabled, certPath, keyPath);
         }
-        if (certPath == null || certPath.isEmpty()) {
-            throw new ServerConfigurationException("TLS is enabled but certificate path is not set [key=" + certKey.getPropertyPath() + ']');
-        }
-        if (keyPath == null || keyPath.isEmpty()) {
-            throw new ServerConfigurationException("TLS is enabled but private key path is not set [key=" + keyKey.getPropertyPath() + ']');
-        }
+        validatePathSet("certificate", certPath, ownCertPath != null, certKey, PropertyKey.TLS_CERT_PATH);
+        validatePathSet("private key", keyPath, ownKeyPath != null, keyKey, PropertyKey.TLS_PRIVATE_KEY_PATH);
         final var resolvedCertPath = resolvePath(rootDir, certPath);
         final var resolvedKeyPath = resolvePath(rootDir, keyPath);
-        validateFileReadable(resolvedCertPath, certKey.getPropertyPath());
-        validateFileReadable(resolvedKeyPath, keyKey.getPropertyPath());
+        validateFileReadable(resolvedCertPath, ownCertPath != null ? certKey : PropertyKey.TLS_CERT_PATH);
+        validateFileReadable(resolvedKeyPath, ownKeyPath != null ? keyKey : PropertyKey.TLS_PRIVATE_KEY_PATH);
         return new ServerTlsConfiguration(true, resolvedCertPath, resolvedKeyPath);
+    }
+
+    /**
+     * Reads the global TLS settings. They are only defaults for the listeners, so nothing is checked here, and
+     * the paths stay as configured: {@link #parse} checks and resolves what each listener ends up with.
+     */
+    public static ServerTlsConfiguration parseGlobal(
+            Properties properties,
+            @Nullable Map<String, String> env,
+            GetStringFn getString
+    ) {
+        return new ServerTlsConfiguration(
+                Boolean.parseBoolean(getString.get(properties, env, PropertyKey.TLS_ENABLED, null)),
+                getString.get(properties, env, PropertyKey.TLS_CERT_PATH, null),
+                getString.get(properties, env, PropertyKey.TLS_PRIVATE_KEY_PATH, null)
+        );
     }
 
     public String getCertPath() {
@@ -95,14 +117,29 @@ public class ServerTlsConfiguration {
         return new File(rootDir, path).getPath();
     }
 
-    private static void validateFileReadable(String path, String propertyPath) throws ServerConfigurationException {
+    private static void validateFileReadable(String path, ConfigPropertyKey key) throws ServerConfigurationException {
         final var file = new File(path);
         if (!file.exists()) {
-            throw new ServerConfigurationException("TLS file does not exist [key=" + propertyPath + ", path=" + path + ']');
+            throw new ServerConfigurationException("TLS file does not exist [key=" + key.getPropertyPath() + ", path=" + path + ']');
         }
         if (!file.canRead()) {
-            throw new ServerConfigurationException("TLS file is not readable [key=" + propertyPath + ", path=" + path + ']');
+            throw new ServerConfigurationException("TLS file is not readable [key=" + key.getPropertyPath() + ", path=" + path + ']');
         }
+    }
+
+    private static void validatePathSet(
+            String description,
+            @Nullable String path,
+            boolean isOwn,
+            ConfigPropertyKey key,
+            ConfigPropertyKey globalKey
+    ) throws ServerConfigurationException {
+        if (path != null && !path.isEmpty()) {
+            return;
+        }
+        throw new ServerConfigurationException("TLS is enabled but " + description + " path is not set: " + (isOwn
+                ? key.getPropertyPath() + " is empty, set it, or remove it to inherit " + globalKey.getPropertyPath()
+                : "set " + key.getPropertyPath() + ", or " + globalKey.getPropertyPath() + " for all listeners"));
     }
 
     @FunctionalInterface

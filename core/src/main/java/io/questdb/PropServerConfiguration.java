@@ -2819,29 +2819,25 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.binaryEncodingMaxLength = getInt(properties, env, PropertyKey.BINARYDATA_ENCODING_MAXLENGTH, 32768);
         }
         final ServerTlsConfiguration.GetStringFn getStringFn = this::getString;
-        this.globalTlsConfig = ServerTlsConfiguration.parse(
-                properties, env, installRoot,
-                PropertyKey.TLS_ENABLED, PropertyKey.TLS_CERT_PATH, PropertyKey.TLS_PRIVATE_KEY_PATH,
-                ServerTlsConfiguration.DISABLED, getStringFn
-        );
+        this.globalTlsConfig = ServerTlsConfiguration.parseGlobal(properties, env, getStringFn);
         this.httpTlsConfig = ServerTlsConfiguration.parse(
                 properties, env, installRoot,
-                PropertyKey.HTTP_TLS_ENABLED, PropertyKey.HTTP_TLS_CERT_PATH, PropertyKey.HTTP_TLS_PRIVATE_KEY_PATH,
+                PropertyKey.HTTP_ENABLED, PropertyKey.HTTP_TLS_ENABLED, PropertyKey.HTTP_TLS_CERT_PATH, PropertyKey.HTTP_TLS_PRIVATE_KEY_PATH,
                 globalTlsConfig, getStringFn
         );
         this.httpMinTlsConfig = ServerTlsConfiguration.parse(
                 properties, env, installRoot,
-                PropertyKey.HTTP_MIN_TLS_ENABLED, PropertyKey.HTTP_MIN_TLS_CERT_PATH, PropertyKey.HTTP_MIN_TLS_PRIVATE_KEY_PATH,
+                PropertyKey.HTTP_MIN_ENABLED, PropertyKey.HTTP_MIN_TLS_ENABLED, PropertyKey.HTTP_MIN_TLS_CERT_PATH, PropertyKey.HTTP_MIN_TLS_PRIVATE_KEY_PATH,
                 globalTlsConfig, getStringFn
         );
         this.lineTcpTlsConfig = ServerTlsConfiguration.parse(
                 properties, env, installRoot,
-                PropertyKey.LINE_TCP_TLS_ENABLED, PropertyKey.LINE_TCP_TLS_CERT_PATH, PropertyKey.LINE_TCP_TLS_PRIVATE_KEY_PATH,
+                PropertyKey.LINE_TCP_ENABLED, PropertyKey.LINE_TCP_TLS_ENABLED, PropertyKey.LINE_TCP_TLS_CERT_PATH, PropertyKey.LINE_TCP_TLS_PRIVATE_KEY_PATH,
                 globalTlsConfig, getStringFn
         );
         this.pgTlsConfig = ServerTlsConfiguration.parse(
                 properties, env, installRoot,
-                PropertyKey.PG_TLS_ENABLED, PropertyKey.PG_TLS_CERT_PATH, PropertyKey.PG_TLS_PRIVATE_KEY_PATH,
+                PropertyKey.PG_ENABLED, PropertyKey.PG_TLS_ENABLED, PropertyKey.PG_TLS_CERT_PATH, PropertyKey.PG_TLS_PRIVATE_KEY_PATH,
                 globalTlsConfig, getStringFn
         );
         if (globalTlsConfig.isEnabled() || httpTlsConfig.isEnabled() || httpMinTlsConfig.isEnabled()

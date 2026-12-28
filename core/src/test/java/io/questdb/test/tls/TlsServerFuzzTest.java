@@ -971,29 +971,25 @@ public class TlsServerFuzzTest extends AbstractBootstrapTest {
             final var rootDir = bootstrap.getRootDirectory();
             final var env = getEnv();
             final ServerTlsConfiguration.GetStringFn getString = TlsBootstrapConfiguration::readSetting;
-            final var globalTls = ServerTlsConfiguration.parse(
-                    properties, env, rootDir,
-                    PropertyKey.TLS_ENABLED, PropertyKey.TLS_CERT_PATH, PropertyKey.TLS_PRIVATE_KEY_PATH,
-                    ServerTlsConfiguration.DISABLED, getString
-            );
+            final var globalTls = ServerTlsConfiguration.parseGlobal(properties, env, getString);
             final var httpTls = ServerTlsConfiguration.parse(
                     properties, env, rootDir,
-                    PropertyKey.HTTP_TLS_ENABLED, PropertyKey.HTTP_TLS_CERT_PATH, PropertyKey.HTTP_TLS_PRIVATE_KEY_PATH,
+                    PropertyKey.HTTP_ENABLED, PropertyKey.HTTP_TLS_ENABLED, PropertyKey.HTTP_TLS_CERT_PATH, PropertyKey.HTTP_TLS_PRIVATE_KEY_PATH,
                     globalTls, getString
             );
             final var httpMinTls = ServerTlsConfiguration.parse(
                     properties, env, rootDir,
-                    PropertyKey.HTTP_MIN_TLS_ENABLED, PropertyKey.HTTP_MIN_TLS_CERT_PATH, PropertyKey.HTTP_MIN_TLS_PRIVATE_KEY_PATH,
+                    PropertyKey.HTTP_MIN_ENABLED, PropertyKey.HTTP_MIN_TLS_ENABLED, PropertyKey.HTTP_MIN_TLS_CERT_PATH, PropertyKey.HTTP_MIN_TLS_PRIVATE_KEY_PATH,
                     globalTls, getString
             );
             final var lineTcpTls = ServerTlsConfiguration.parse(
                     properties, env, rootDir,
-                    PropertyKey.LINE_TCP_TLS_ENABLED, PropertyKey.LINE_TCP_TLS_CERT_PATH, PropertyKey.LINE_TCP_TLS_PRIVATE_KEY_PATH,
+                    PropertyKey.LINE_TCP_ENABLED, PropertyKey.LINE_TCP_TLS_ENABLED, PropertyKey.LINE_TCP_TLS_CERT_PATH, PropertyKey.LINE_TCP_TLS_PRIVATE_KEY_PATH,
                     globalTls, getString
             );
             final var pgTls = ServerTlsConfiguration.parse(
                     properties, env, rootDir,
-                    PropertyKey.PG_TLS_ENABLED, PropertyKey.PG_TLS_CERT_PATH, PropertyKey.PG_TLS_PRIVATE_KEY_PATH,
+                    PropertyKey.PG_ENABLED, PropertyKey.PG_TLS_ENABLED, PropertyKey.PG_TLS_CERT_PATH, PropertyKey.PG_TLS_PRIVATE_KEY_PATH,
                     globalTls, getString
             );
             return new DynamicPropServerConfiguration(

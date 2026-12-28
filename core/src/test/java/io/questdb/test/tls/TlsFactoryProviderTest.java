@@ -186,6 +186,46 @@ public class TlsFactoryProviderTest {
     }
 
     @Test
+    public void testListenerThatIsOffLoadsNoCertificate() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        TestUtils.assertMemoryLeak(() -> {
+            final var tls = new ServerTlsConfiguration(true, certPath, keyPath);
+            // a listener that is off can have TLS enabled without a certificate
+            final var tlsWithoutFiles = new ServerTlsConfiguration(true, null, null);
+            final var listeners = new String[]{"http", "http.min", "line.tcp", "pg"};
+            for (var off = 0; off < listeners.length; off++) {
+                final var fpf = new TlsFactoryProviderFactory(
+                        off == 0 ? tlsWithoutFiles : tls,
+                        off == 1 ? tlsWithoutFiles : tls,
+                        off == 2 ? tlsWithoutFiles : tls,
+                        off == 3 ? tlsWithoutFiles : tls
+                );
+                final var props = new Properties();
+                props.setProperty(listeners[off] + ".enabled", "false");
+                final var config = new PropServerConfiguration(
+                        root, props, null, LOG, new BuildInformationHolder(),
+                        FilesFacadeImpl.INSTANCE, MicrosecondClockImpl.INSTANCE, fpf
+                );
+                final var provider = fpf.getInstance(config, null, null);
+                final var factories = new SocketFactory[]{
+                        provider.getHttpSocketFactory(),
+                        provider.getHttpMinSocketFactory(),
+                        provider.getLineSocketFactory(),
+                        provider.getPGWireSocketFactory()
+                };
+                for (var i = 0; i < factories.length; i++) {
+                    if (i == off) {
+                        assertSame(listeners[i], PlainSocketFactory.INSTANCE, factories[i]);
+                    } else {
+                        assertTrue(listeners[i], factories[i] instanceof JavaTlsServerSocketFactory);
+                    }
+                }
+                provider.close();
+            }
+        });
+    }
+
+    @Test
     public void testMixedConfig() throws Exception {
         Assume.assumeTrue("openssl not available", opensslAvailable);
         TestUtils.assertMemoryLeak(() -> {
