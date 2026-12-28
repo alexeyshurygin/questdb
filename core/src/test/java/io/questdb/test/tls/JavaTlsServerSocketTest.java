@@ -34,6 +34,7 @@ import io.questdb.network.TlsSessionInitFailedException;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
+import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.tools.TestUtils;
@@ -111,6 +112,10 @@ public class JavaTlsServerSocketTest {
     // record of unsent ciphertext with the answers to key updates behind it, and the plaintext of a short write.
     private static final int MEMORY_BOUND = MAX_RECORD + MAX_UNSENT + KEY_UPDATE_SIZE + 16_384;
     private static final int MEMORY_BUF_SIZE = 64 * 1024;
+    // What the limit must leave for a call to take more than the least it works with, which is what the calls of a
+    // connection take together when each takes its least: a record on its way in, the answer to a key update, and a
+    // record of 2 KiB on its way out with the copy of its plaintext. A record adds up to 325 bytes to its plaintext.
+    private static final int MEMORY_RESERVE = MAX_RECORD + 325 + 2 * 2_048 + 325;
     // A made-up fd: only a MemoryTransport ever sees it.
     private static final long MEMORY_FD = 1_000_000;
     // A close_notify alert record before any cipher change: warning level, description 0 (RFC 5246, 7.2).
@@ -567,6 +572,36 @@ public class JavaTlsServerSocketTest {
             transport.toServer.append(bytes, 0, bytes.length);
             assertEquals(-1, server.recv(buf, MEMORY_BUF_SIZE));
             assertTrue("recv() makes one read", transport.toServer.available() >= bytes.length - MAX_READ);
+        });
+    }
+
+    @Test
+    public void testEngineThatWantsMoreThanWholeRecordFailsRecvUnderMemoryLimit() throws Exception {
+        // The limit leaves room for the record and for nothing behind it. An engine that asks for the rest of a record
+        // whose every byte is there gets no larger buffer: recv() gives the connection up with nothing read behind
+        // the record.
+        final var engine = new ScriptedEngine();
+        assertWithMemoryHandshake(engine.context(), -1, TLS_13, (client, server, transport, buf) -> {
+            engine.unwrapStep = (delegate, src, dst) -> new SSLEngineResult(
+                    SSLEngineResult.Status.BUFFER_UNDERFLOW,
+                    SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
+                    0,
+                    0
+            );
+            final var record = client.encrypt("whole".getBytes(StandardCharsets.UTF_8));
+            transport.toServer.append(record, 0, record.length);
+            final var bytes = new byte[100_000];
+            transport.toServer.append(bytes, 0, bytes.length);
+            final int n;
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + record.length);
+            try {
+                n = server.recv(buf, MEMORY_BUF_SIZE);
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            assertEquals(-1, n);
+            assertEquals("bytes left in the socket", bytes.length, transport.toServer.available());
+            assertEquals(0, transport.tlsMemory());
         });
     }
 
@@ -1500,13 +1535,15 @@ public class JavaTlsServerSocketTest {
     public void testMemoryLimitDoesNotFailTrimming() throws Exception {
         // recv() may use what it reads into and not one byte more. What it leaves pending then has no room for a block
         // of its own and stays in the old one, which shrinks.
+        // The limit left room for the largest read until recv() began to keep a reserve under it; it now leaves room
+        // for the first record, which is what recv() reads into then.
         assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
             final var first = pattern(1_000, 0);
             final var second = pattern(8_000, 1);
             client.write(first);
             final var record = client.encrypt(second);
             transport.toServer.append(record, 0, 100);
-            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + MAX_READ);
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + first.length + JDK_RECORD_OVERHEAD);
             try {
                 assertEquals(first.length, server.recv(buf, MAX_READ));
             } finally {
@@ -1892,7 +1929,8 @@ public class JavaTlsServerSocketTest {
     @Test
     public void testMemoryLimitServesSendWheneverLessMemoryDoes() throws Exception {
         // send() takes the room for a record and for the copy of its plaintext before it encrypts the record: for a
-        // full record when the limit allows both, for a record of 2 KiB otherwise. It fails only below the room for
+        // full record when the limit has room to spare for both, which is room for them and for the least that the
+        // calls of a connection take together, and for a record of 2 KiB otherwise. It fails only below the room for
         // the short record, which is twice its plaintext and the overhead of a record, with nothing encrypted, and
         // works from there up, whatever the socket takes.
         // The limit stays in place over all calls of a connection, as the server's does.
@@ -1915,9 +1953,9 @@ public class JavaTlsServerSocketTest {
             final var budget = (long) row[2];
             final var shortRecord = Math.min(length, 2_048);
             final var leastRoom = 2 * shortRecord + recordOverhead;
-            final var fullRecordRoom = Math.min(length, 16_384) + MAX_RECORD;
+            final var fullRecordRoom = Math.min(length, 16_384) + MAX_RECORD + MEMORY_RESERVE;
             final var headrooms = new IntList();
-            for (var headroom = 0; headroom <= 40_000; headroom += 1_000) {
+            for (var headroom = 0; headroom <= 60_000; headroom += 1_000) {
                 headrooms.add(headroom);
             }
             headrooms.add(leastRoom - 1);
@@ -1961,15 +1999,293 @@ public class JavaTlsServerSocketTest {
                     client.pump();
                     client.assertHealthy();
                     assertArrayEquals(message, data, client.plaintext());
-                    // each record is a full one when the limit has room for it and its copy, and a short one otherwise
+                    // each record is a full one when the limit has room to spare for it and its copy, and a short one
+                    // otherwise
                     final var fullRecord = protocol.equals(TLS_13) ? MAX_RECORD_PLAINTEXT : 16_384;
                     var expectedRecords = 0;
                     for (var left = length; left > 0; expectedRecords++) {
-                        left -= Math.min(left, Math.min(left, 16_384) + MAX_RECORD <= headroom ? fullRecord : 2_048);
+                        left -= Math.min(left, Math.min(left, 16_384) + MAX_RECORD + MEMORY_RESERVE <= headroom ? fullRecord : 2_048);
                     }
                     assertEquals(message, expectedRecords, countRecords(client.wire(), wireBefore));
                 });
             }
+        }
+    }
+
+    @Test
+    public void testMemoryLimitServesInterleavedCallsFromLeastRoom() throws Exception {
+        // recv() and send() take turns in random order while records wait in the socket, which takes a random part of
+        // what each send() writes. The limit stays in place over all calls and leaves room for the least the calls
+        // take together, or a random amount more: the longest record that arrives, and a short record on its way out
+        // with the copy of its plaintext. Every connection is served.
+        final var rnd = TestUtils.generateRandom(LOG);
+        final var recordOverhead = MAX_RECORD - 16_384;
+        final var recvBufSize = 20_000;
+        for (var i = 0; i < 300; i++) {
+            final var iteration = i;
+            final var protocol = rnd.nextBoolean() ? TLS_12 : TLS_13;
+            assertWithMemoryHandshake(-1, protocol, (client, server, transport, buf) -> {
+                var up = new byte[0];
+                var longestRecord = 0;
+                for (int r = 0, records = 1 + rnd.nextInt(8); r < records; r++) {
+                    final var plain = pattern(Math.min(randomLength(rnd), protocol.equals(TLS_13) ? MAX_RECORD_PLAINTEXT : 16_384), r);
+                    final var record = client.encrypt(plain);
+                    assertEquals("one record", record.length, recordLength(record, 0));
+                    longestRecord = Math.max(longestRecord, record.length);
+                    transport.toServer.append(record, 0, record.length);
+                    up = concat(up, plain);
+                }
+                final var down = pattern(randomLength(rnd) + (rnd.nextBoolean() ? 20_000 : 0), 9);
+                putBytes(buf, down);
+                final var leastRoom = longestRecord + 2 * Math.min(down.length, 2_048) + recordOverhead;
+                final var headroom = leastRoom + switch (rnd.nextInt(4)) {
+                    case 0 -> 0;
+                    case 1 -> rnd.nextInt(400);
+                    case 2 -> rnd.nextInt(20_000);
+                    default -> rnd.nextInt(70_000);
+                };
+                final var maxCallerRoom = switch (rnd.nextInt(3)) {
+                    case 0 -> 64;
+                    case 1 -> 2_000;
+                    default -> recvBufSize;
+                };
+                final var message = "iteration " + iteration + ", " + protocol + ", " + up.length + " bytes in, the longest record of "
+                        + longestRecord + ", " + down.length + " bytes out, headroom=" + headroom + ", caller's buffer of up to " + maxCallerRoom;
+                final var recvBuf = Unsafe.malloc(recvBufSize, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + headroom);
+                try {
+                    var got = 0;
+                    var sent = 0;
+                    for (var calls = 0; got < up.length || sent < down.length; calls++) {
+                        assertTrue("no progress: " + message, calls < 1_000_000);
+                        if (got < up.length && (sent == down.length || rnd.nextBoolean())) {
+                            final var n = server.recv(recvBuf, 1 + rnd.nextInt(maxCallerRoom));
+                            assertTrue("recv() returned " + n + " at " + got + ": " + message, n > 0 && got + n <= up.length);
+                            assertNativeBytes(Arrays.copyOfRange(up, got, got + n), recvBuf);
+                            got += n;
+                        } else {
+                            transport.sendBudget = switch (rnd.nextInt(4)) {
+                                case 0 -> 0;
+                                case 1 -> 50;
+                                case 2 -> rnd.nextInt(20_000);
+                                default -> Long.MAX_VALUE;
+                            };
+                            final var n = server.send(buf + sent, rnd.nextInt(4) == 0 ? 1 + rnd.nextInt(down.length - sent) : down.length - sent);
+                            assertTrue("send() returned " + n + " at " + sent + ": " + message, n >= 0);
+                            sent += n;
+                        }
+                    }
+                    transport.sendBudget = Long.MAX_VALUE;
+                    if (server.wantsTlsWrite()) {
+                        assertEquals(message, 0, server.tlsIO(Socket.WRITE_FLAG));
+                    }
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                    Unsafe.free(recvBuf, recvBufSize, MemoryTag.NATIVE_DEFAULT);
+                }
+                assertEquals(message, 0, transport.tlsMemory());
+                client.pump();
+                client.assertHealthy();
+                assertArrayEquals(message, down, client.plaintext());
+            });
+        }
+    }
+
+    @Test
+    public void testMemoryLimitServesKeyUpdateAheadOfRecordsWheneverLessMemoryDoes() throws Exception {
+        // One read may bring a key update together with as many records as the buffer takes. The answer to the key
+        // update needs its room all the same, so the connection needs room for the answer and one record, and works
+        // with any more than that. The steps are short: a buffer that the limit just allows leaves the answer no room.
+        final var recordSize = 1_000;
+        final var records = 60;
+        final var data = pattern(records * recordSize, 3);
+        assertServedFromLeastRoom("a key update ahead of " + records + " records", TLS_13, 34_000, 100,
+                (client, server, transport, buf) -> {
+                    client.keyUpdate();
+                    var longestRecord = 0;
+                    for (var i = 0; i < records; i++) {
+                        final var record = client.encrypt(Arrays.copyOfRange(data, i * recordSize, (i + 1) * recordSize));
+                        assertEquals("one record", record.length, recordLength(record, 0));
+                        longestRecord = Math.max(longestRecord, record.length);
+                        transport.toServer.append(record, 0, record.length);
+                    }
+                    // the answer is a key update, too, and waits for the socket while the records are read
+                    return new int[]{longestRecord + KEY_UPDATE_SIZE, longestRecord + KEY_UPDATE_SIZE};
+                },
+                (client, server, transport, buf) -> {
+                    if (!recvAll(server, buf, data.length, MEMORY_BUF_SIZE)) {
+                        return false;
+                    }
+                    assertNativeBytes(data, buf);
+                    assertTrue("the answer is due", server.wantsTlsWrite());
+                    assertEquals(0, server.tlsIO(Socket.WRITE_FLAG));
+                    client.pump();
+                    client.assertHealthy();
+                    return true;
+                });
+    }
+
+    @Test
+    public void testMemoryLimitServesRecvBehindKeyUpdateWheneverLessMemoryDoes() throws Exception {
+        // The socket holds a record, a key update and another record. The answer to the key update waits for the
+        // socket while the second record is read, so the connection cannot work without room for that record and for
+        // the answer, which is a key update, too. It works with room for a record and for what the socket sets aside
+        // for an answer before it knows the answer's length, and with any more than that, whatever the caller's
+        // buffer.
+        // Each row: the caller's buffer, the plaintext of each record.
+        final var rows = new int[][]{
+                {900, 16_000},
+                {16_000, 16_000},
+                {MEMORY_BUF_SIZE, 16_000},
+                {900, MAX_RECORD_PLAINTEXT},
+                {16_000, MAX_RECORD_PLAINTEXT},
+                {900, 2_048},
+                {MEMORY_BUF_SIZE, 5_000},
+        };
+        for (var row : rows) {
+            final var callerRoom = row[0];
+            final var recordSize = row[1];
+            final var data = pattern(2 * recordSize, 5);
+            assertServedFromLeastRoom("caller's buffer of " + callerRoom + ", records of " + recordSize, TLS_13, 50_000, 250,
+                    (client, server, transport, buf) -> {
+                        var longestRecord = 0;
+                        for (var i = 0; i < 2; i++) {
+                            final var record = client.encrypt(Arrays.copyOfRange(data, i * recordSize, (i + 1) * recordSize));
+                            assertEquals("one record", record.length, recordLength(record, 0));
+                            longestRecord = Math.max(longestRecord, record.length);
+                            transport.toServer.append(record, 0, record.length);
+                            if (i == 0) {
+                                client.keyUpdate();
+                            }
+                        }
+                        return new int[]{longestRecord + KEY_UPDATE_SIZE, longestRecord + MAX_RECORD - 16_384};
+                    },
+                    (client, server, transport, buf) -> {
+                        if (!recvAll(server, buf, data.length, callerRoom)) {
+                            return false;
+                        }
+                        assertNativeBytes(data, buf);
+                        assertTrue("the answer is due", server.wantsTlsWrite());
+                        assertEquals(0, server.tlsIO(Socket.WRITE_FLAG));
+                        client.pump();
+                        client.assertHealthy();
+                        return true;
+                    });
+        }
+    }
+
+    @Test
+    public void testMemoryLimitServesRecvBehindShortWriteWheneverLessMemoryDoes() throws Exception {
+        // send() leaves a record that the socket took 50 bytes of, with the copy of its plaintext. A record arrives
+        // and is read before the socket takes the rest. What send() leaves counts for recv(): the connection needs
+        // room for a short record less those 50 bytes, for its copy and for the record that arrives, and works with
+        // any more than that. A full record, which takes more, goes out only when the limit has room to spare.
+        // Each row: the protocol, the bytes to send, the caller's buffer for recv(), the plaintext of the record that
+        // arrives.
+        final var rows = new Object[][]{
+                {TLS_13, 16_000, MEMORY_BUF_SIZE, 16_000},
+                {TLS_12, 16_000, MEMORY_BUF_SIZE, 16_000},
+                {TLS_13, 16_000, 900, 16_000},
+                {TLS_13, 40_000, 900, 16_000},
+                {TLS_12, 40_000, MEMORY_BUF_SIZE, 16_000},
+                {TLS_13, 100, 900, 16_000},
+                {TLS_13, 2_048, MEMORY_BUF_SIZE, 16_000},
+                {TLS_13, 16_000, 900, 100},
+        };
+        final var taken = 50;
+        final var recordOverhead = MAX_RECORD - 16_384;
+        for (var row : rows) {
+            final var protocol = (String) row[0];
+            final var length = (int) row[1];
+            final var callerRoom = (int) row[2];
+            final var down = pattern(length, 0);
+            final var up = pattern((int) row[3], 9);
+            final var message = protocol + ", " + length + " bytes to send, caller's buffer of " + callerRoom + ", a record of " + up.length;
+            assertServedFromLeastRoom(message, protocol, 60_000, 500,
+                    (client, server, transport, buf) -> {
+                        final var record = client.encrypt(up);
+                        assertEquals("one record", record.length, recordLength(record, 0));
+                        transport.toServer.append(record, 0, record.length);
+                        // both sides add the same to the plaintext of a record
+                        final var shortRecord = Math.min(length, 2_048);
+                        final var unsent = shortRecord + record.length - up.length - taken;
+                        final var room = Math.max(2 * shortRecord + recordOverhead, unsent + shortRecord + record.length);
+                        return new int[]{room, room};
+                    },
+                    (client, server, transport, buf) -> {
+                        putBytes(buf, down);
+                        transport.sendBudget = taken;
+                        var sent = server.send(buf, length);
+                        if (sent < 0) {
+                            assertEquals("nothing is encrypted", taken, transport.sendBudget);
+                            return false;
+                        }
+                        assertTrue("the record waits for the socket", server.wantsTlsWrite());
+                        final var upBuf = buf + length;
+                        if (!recvAll(server, upBuf, up.length, Math.min(callerRoom, MEMORY_BUF_SIZE - length))) {
+                            return false;
+                        }
+                        assertNativeBytes(up, upBuf);
+                        transport.sendBudget = Long.MAX_VALUE;
+                        for (var calls = 0; sent < length; calls++) {
+                            assertTrue("send() makes no progress", calls < 100);
+                            final var n = server.send(buf + sent, length - sent);
+                            assertTrue("send() fails with less held than before: " + n, n >= 0);
+                            sent += n;
+                        }
+                        assertEquals(0, transport.tlsMemory());
+                        client.pump();
+                        client.assertHealthy();
+                        assertArrayEquals(down, client.plaintext());
+                        return true;
+                    });
+        }
+    }
+
+    @Test
+    public void testMemoryLimitServesSendBehindBufferedRecordsWheneverLessMemoryDoes() throws Exception {
+        // The caller reads 100 bytes of the many records in the socket and then sends. What recv() leaves counts for
+        // send(): the connection needs room for the rest of the first record's plaintext and for a short record with
+        // its copy, and works with any more than that. recv() reads further records ahead only when the limit has room
+        // to spare.
+        final var recordSize = 1_000;
+        final var records = 30;
+        final var callerRoom = 100;
+        final var up = pattern(records * recordSize, 3);
+        final var down = pattern(2_048, 4);
+        final var recordOverhead = MAX_RECORD - 16_384;
+        for (var protocol : new String[]{TLS_12, TLS_13}) {
+            assertServedFromLeastRoom(protocol, protocol, 40_000, 250,
+                    (client, server, transport, buf) -> {
+                        for (var i = 0; i < records; i++) {
+                            final var record = client.encrypt(Arrays.copyOfRange(up, i * recordSize, (i + 1) * recordSize));
+                            assertEquals("one record", record.length, recordLength(record, 0));
+                            transport.toServer.append(record, 0, record.length);
+                        }
+                        final var room = recordSize - callerRoom + 2 * down.length + recordOverhead;
+                        return new int[]{room, room};
+                    },
+                    (client, server, transport, buf) -> {
+                        final var first = server.recv(buf, callerRoom);
+                        if (first < 0) {
+                            return false;
+                        }
+                        assertEquals(callerRoom, first);
+                        final var downBuf = buf + up.length;
+                        putBytes(downBuf, down);
+                        final var sent = server.send(downBuf, down.length);
+                        if (sent < 0) {
+                            return false;
+                        }
+                        assertEquals(down.length, sent);
+                        assertTrue("recv() fails with less held than before", recvAll(server, buf + first, up.length - first, callerRoom));
+                        assertNativeBytes(up, buf);
+                        assertEquals(0, transport.tlsMemory());
+                        client.pump();
+                        client.assertHealthy();
+                        assertArrayEquals(down, client.plaintext());
+                        return true;
+                    });
         }
     }
 
@@ -3024,6 +3340,61 @@ public class JavaTlsServerSocketTest {
         }
     }
 
+    /**
+     * Runs a connection at one headroom after another, each time with the limit in place over all of its calls, as
+     * the server's is. The connection must fail below the least room, be served from the most room up, and once a
+     * headroom serves it, every larger one must.
+     *
+     * @param prepare puts the client's bytes in place and returns two numbers: the room below which the connection
+     *                cannot work, and the room from which it must; the same number twice when the rules of the socket
+     *                tell the room to the byte
+     * @param run     drives the server under the limit; false when a call failed the connection
+     */
+    private static void assertServedFromLeastRoom(
+            String message,
+            String protocol,
+            int maxHeadroom,
+            int step,
+            MemoryPreparation prepare,
+            LimitedScenario run
+    ) throws Exception {
+        final var rooms = new int[2];
+        final var served = new StringBuilder();
+        final var expectedServed = new StringBuilder();
+        final var firstServed = new int[]{-1};
+        // the two last runs sit on either side of the rooms that the rules tell
+        for (var headroom = 0; headroom <= maxHeadroom + 2 * step; headroom += step) {
+            final var sweepHeadroom = headroom;
+            assertWithMemoryHandshake(-1, protocol, (client, server, transport, buf) -> {
+                final var prepared = prepare.run(client, server, transport, buf);
+                rooms[0] = prepared[0];
+                rooms[1] = prepared[1];
+                final var room = sweepHeadroom <= maxHeadroom ? sweepHeadroom
+                        : sweepHeadroom == maxHeadroom + step ? rooms[0] - 1 : rooms[1];
+                final boolean isServed;
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + room);
+                try {
+                    isServed = run.run(client, server, transport, buf);
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                }
+                if (isServed && firstServed[0] < 0) {
+                    firstServed[0] = room;
+                }
+                // between the two rooms the socket decides, and what it serves once it serves from there up
+                final var isExpected = room >= rooms[1] || (room >= rooms[0] && firstServed[0] >= 0 && room >= firstServed[0]);
+                if (isServed) {
+                    served.append(room).append(' ');
+                }
+                if (isExpected) {
+                    expectedServed.append(room).append(' ');
+                }
+            });
+        }
+        assertTrue("the rooms are within the sweep: " + Arrays.toString(rooms), rooms[0] > 0 && rooms[0] <= rooms[1] && rooms[1] < maxHeadroom);
+        assertEquals("headrooms that serve, of " + Arrays.toString(rooms) + ": " + message, expectedServed.toString(), served.toString());
+    }
+
     private static void assertWithHandshake(NetworkFacade nf, String clientProtocol, HandshakeScenario scenario) throws Exception {
         Assume.assumeTrue("openssl not available", opensslAvailable);
         TestUtils.assertMemoryLeak(() -> {
@@ -3261,8 +3632,42 @@ public class JavaTlsServerSocketTest {
     /**
      * @return the length of the TLS record at {@code offset} of {@code wire}, header included, as its header tells it
      */
+    /**
+     * @return a length of up to 40,000 bytes that is as likely tiny as it is close to a full record
+     */
+    private static int randomLength(Rnd rnd) {
+        return switch (rnd.nextInt(6)) {
+            case 0 -> 1 + rnd.nextInt(50);
+            case 1 -> 1 + rnd.nextInt(2_100);
+            case 2 -> 16_300 + rnd.nextInt(200);
+            case 3 -> 1 + rnd.nextInt(16_384);
+            case 4 -> 16_384;
+            default -> 1 + rnd.nextInt(40_000);
+        };
+    }
+
     private static int recordLength(byte[] wire, int offset) {
         return 5 + (((wire[offset + 3] & 0xff) << 8) | (wire[offset + 4] & 0xff));
+    }
+
+    /**
+     * Reads {@code length} bytes, at most {@code callerRoom} per call.
+     *
+     * @return false when recv() failed the connection
+     */
+    private static boolean recvAll(JavaTlsServerSocket server, long buf, int length, int callerRoom) {
+        var got = 0;
+        for (var calls = 0; got < length; calls++) {
+            assertTrue("recv() makes no progress", calls < 100_000);
+            final var n = server.recv(buf + got, Math.min(callerRoom, length - got));
+            if (n < 0) {
+                assertEquals(-1, n);
+                assertFalse(server.isMorePlaintextBuffered());
+                return false;
+            }
+            got += n;
+        }
+        return true;
     }
 
     private static int recvUntilNonZero(JavaTlsServerSocket socket, long buf, int len) {
@@ -3348,6 +3753,16 @@ public class JavaTlsServerSocketTest {
     @FunctionalInterface
     private interface HandshakeScenario {
         void run(EngineClient client, JavaTlsServerSocket server, long buf) throws Exception;
+    }
+
+    @FunctionalInterface
+    private interface LimitedScenario {
+        boolean run(MemoryClient client, JavaTlsServerSocket server, MemoryTransport transport, long buf) throws Exception;
+    }
+
+    @FunctionalInterface
+    private interface MemoryPreparation {
+        int[] run(MemoryClient client, JavaTlsServerSocket server, MemoryTransport transport, long buf) throws Exception;
     }
 
     @FunctionalInterface

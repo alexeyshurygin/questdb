@@ -47,25 +47,37 @@ TLS support follows the **overlay pattern**:
    heap, which `NATIVE_TLS_RSS` does not count.
 
    Buffers count towards the server's memory limit (`ram.usage.limit.bytes`,
-   `ram.usage.limit.percent`). When it refuses a buffer, a call makes do with less,
-   and a call that works with some room under the limit works with any more room
-   than that:
+   `ram.usage.limit.percent`). When the limit is close, a call makes do with the
+   least it can work with:
 
-   - `recv()` reads in smaller pieces, down to the one record on its way, and
-     decrypts a record that the caller has no room for through a temporary buffer
-     on the Java heap. The connection closes only when the limit has no room for
-     the ciphertext of that record: 16,709 bytes at most.
+   - `recv()` reads the one record on its way and nothing behind it, and decrypts
+     a record that the caller has no room for through a temporary buffer on the
+     Java heap. The connection closes only when the limit has no room for the
+     ciphertext of that record: 16,709 bytes at most.
    - `send()` takes the room for a record and for the copy of its plaintext before
-     it encrypts the record: up to 33,093 bytes for a full record. When the limit
-     refuses them, it sends records of at most 2 KiB through a temporary buffer on
-     the Java heap; such a record takes twice its plaintext and 325 bytes, 4,421
-     bytes at most. The connection closes only when the limit refuses those, and
-     nothing has been encrypted then.
+     it encrypts the record: up to 33,093 bytes for a full record. Without them,
+     it sends records of at most 2 KiB through a temporary buffer on the Java
+     heap; such a record takes twice its plaintext and 325 bytes, 4,421 bytes at
+     most. The connection closes only when the limit refuses those, and nothing
+     has been encrypted then.
    - A handshake record, an answer to a key update and `close_notify` take 325
      bytes, or their own length when they are longer.
 
-   The limit counts the memory of the whole server, so the room it leaves to a call
-   is what the other threads leave.
+   What one call leaves pending takes room from the next: a record that waits for
+   the socket counts for the `recv()` that follows, and plaintext that waits for
+   the caller counts for the next `send()`. So a call takes more than its least
+   only when the limit then still has 21,455 bytes left, which is the least that
+   all calls of a connection take together: a record on its way in (16,709), an
+   answer to a key update (325) and a short record on its way out with its copy
+   (4,421). A full record therefore goes out when the limit has up to 54,548
+   bytes of room, and `recv()` reads ahead when it has room for the read and
+   21,455 bytes. With that, a connection that works with some room under the
+   limit works with any more room than that. Answers to key updates that the peer
+   does not read are the exception: up to 20 KiB of them wait for the socket, and
+   the reserve has room for one.
+
+   The limit counts the memory of the whole server, so the room it leaves to a
+   connection is what the other threads leave.
 
 5. **`PemReader`** -- loads PEM-encoded X.509 certificates and PKCS8 private
    keys to create an `SSLContext`.

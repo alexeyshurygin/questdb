@@ -67,20 +67,29 @@ import java.nio.ByteBuffer;
  * That makes 53 KiB of native buffers at the very most, whatever the peer sends or leaves unread. The state that
  * {@link SSLEngine} keeps on the Java heap comes on top.
  * <p>
- * The sizes above are what a call asks for first. When the memory limit refuses them, the call makes do with less, and
- * a call that works with some room under the limit works with any more room than that:
+ * The sizes above are what a call asks for first. When the memory limit is close, the call makes do with the least it
+ * can work with:
  * <ul>
- * <li>{@link #recv(long, int)} reads in smaller pieces, down to the one record on its way, and decrypts a record that
- * the caller has no room for through a temporary buffer on the Java heap. It fails the connection only when the limit
- * has no room for the ciphertext of that one record: {@value #MAX_RECORD_BYTES} bytes at most.</li>
+ * <li>{@link #recv(long, int)} reads the one record on its way and nothing behind it, and decrypts a record that the
+ * caller has no room for through a temporary buffer on the Java heap. It fails the connection only when the limit has
+ * no room for the ciphertext of that one record: {@value #MAX_RECORD_BYTES} bytes at most.</li>
  * <li>{@link #send(long, int)} takes the room for a record and for the copy of its plaintext before it encrypts the
- * record, as it cannot take an encrypted record back. A full record takes up to 33,093 bytes with its copy. When the
- * limit refuses them, the record carries at most 2 KiB and goes through a temporary buffer on the Java heap; it takes
- * twice its plaintext and {@value #MAX_RECORD_OVERHEAD_BYTES} bytes, 4,421 bytes at most. The call fails the
- * connection only when the limit refuses those, and has encrypted nothing then.</li>
+ * record, as it cannot take an encrypted record back. A full record takes up to 33,093 bytes with its copy. Without
+ * them, the record carries at most 2 KiB and goes through a temporary buffer on the Java heap; it takes twice its
+ * plaintext and {@value #MAX_RECORD_OVERHEAD_BYTES} bytes, 4,421 bytes at most. The call fails the connection only
+ * when the limit refuses those, and has encrypted nothing then.</li>
  * <li>A handshake record, an answer to a key update and close_notify take {@value #MAX_RECORD_OVERHEAD_BYTES} bytes,
  * or their own length when they are longer.</li>
  * </ul>
+ * What one call leaves pending takes room from the next: a record that waits for the socket counts for the
+ * {@link #recv(long, int)} that follows, as the plaintext that waits for the caller counts for the next
+ * {@link #send(long, int)}. So a call takes more than the least only when the limit then still has
+ * {@value #RESERVE_BYTES} bytes left, which is the least that all calls of a connection take together: a record on its
+ * way in, an answer to a key update, and a short record on its way out with its copy. With that, a connection that
+ * works with some room under the limit works with any more room than that. Answers to key updates that the peer does
+ * not read are the exception: up to {@value #MAX_UNSENT_BYTES} bytes of them wait for the socket, and the reserve has
+ * room for one.
+ * <p>
  * The limit counts the memory of the whole server: what it leaves to a call is what the other threads leave.
  */
 public final class JavaTlsServerSocket implements Socket {
@@ -114,6 +123,11 @@ public final class JavaTlsServerSocket implements Socket {
     // A full data record takes 16.4 KB of it, which leaves a slow reader more than 90 answers of 43 bytes.
     private static final int MAX_UNSENT_BYTES = 20 * 1024;
     private static final int RECORD_HEADER_BYTES = 5;
+    // What the calls of a connection take together when each takes the least it can work with: a record on its way in,
+    // an answer to a key update, and a short record on its way out with the copy of its plaintext. A call takes more
+    // than its least only when the memory limit then still has this much room, so that no later call of the connection
+    // fails for what an earlier one took above its least.
+    private static final int RESERVE_BYTES = MAX_RECORD_BYTES + 2 * MAX_RECORD_OVERHEAD_BYTES + 2 * MAX_SHORT_RECORD_PLAINTEXT_BYTES;
     private static final int SHUT_RD = 0;
     private static final int STATE_CLOSING = 3;
     private static final int STATE_EMPTY = 0;
@@ -409,6 +423,28 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
+     * Grows a block that a call can work without: only when the memory limit has room for the growth and for
+     * {@value #RESERVE_BYTES} bytes more.
+     *
+     * @return the block of {@code newSize} bytes, or 0 when the limit has no such room; the old block is then intact
+     */
+    private static long growWithRoomToSpare(long ptr, int size, int newSize) {
+        if (hasRoomToSpare(newSize - size)) {
+            try {
+                return Unsafe.realloc(ptr, size, newSize, MemoryTag.NATIVE_TLS_RSS);
+            } catch (CairoException e) {
+                // another thread has taken the room since
+            }
+        }
+        return 0;
+    }
+
+    private static boolean hasRoomToSpare(int size) {
+        final var limit = Unsafe.getRssMemLimit();
+        return limit <= 0 || Unsafe.getRssMemUsed() + size + RESERVE_BYTES <= limit;
+    }
+
+    /**
      * Moves {@code size} bytes at offset {@code lo} to a block of their size and frees the old one. That copies the
      * bytes once, where moving them to the front and shrinking the block copies them twice. The method never throws:
      * when the memory limit leaves no room for both blocks, it shrinks the old one.
@@ -637,34 +673,39 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
-     * Grows the input buffer to {@code wanted} bytes, or, when the memory limit refuses that, to the largest half,
-     * quarter and so on that it allows, but not to less than the record at hand takes. A buffer that cannot grow
-     * will do as it is while it has room behind the pending bytes, which start at its front.
+     * Grows the input buffer to {@code wanted} bytes, or, when the memory limit has no room to spare for that, to the
+     * largest half, quarter and so on that it has, but not to less than the record at hand takes, or its header while
+     * that is on its way. For that much the limit needs no room to spare, and everything that the other buffers hold
+     * above their bytes makes room first. A buffer that cannot grow will do as it is while it has room behind the
+     * pending bytes, which start at its front.
      */
-    private void growInput(int wanted) {
-        final var recordLength = Math.min(getBufferedRecordLength(), MAX_RECORD_BYTES);
+    private void growInput(int wanted) throws SSLException {
+        final var needed = Math.max(RECORD_HEADER_BYTES, Math.min(getBufferedRecordLength(), MAX_RECORD_BYTES));
         var capacity = wanted;
         for (; ; ) {
-            try {
+            if (capacity <= needed) {
+                if (!hasRoomToSpare(capacity - inputCapacity)) {
+                    // the plaintext of the record before this one has gone to the caller
+                    trimStagedPlaintext(true);
+                    trimOutput();
+                }
                 inputPtr = Unsafe.realloc(inputPtr, inputCapacity, capacity, MemoryTag.NATIVE_TLS_RSS);
                 inputCapacity = capacity;
                 return;
-            } catch (CairoException e) {
-                if (stagedCapacity > 0) {
-                    // the plaintext of the record before this one has gone to the caller: its room comes back first
-                    assert stagedLo == stagedHi;
-                    stagedPtr = Unsafe.free(stagedPtr, stagedCapacity, MemoryTag.NATIVE_TLS_RSS);
-                    stagedCapacity = 0;
-                    continue;
+            }
+            final var ptr = growWithRoomToSpare(inputPtr, inputCapacity, capacity);
+            if (ptr != 0) {
+                inputPtr = ptr;
+                inputCapacity = capacity;
+                return;
+            }
+            capacity = Math.max(capacity / 2, needed);
+            if (capacity <= inputCapacity) {
+                if (inputHi < inputCapacity) {
+                    return;
                 }
-                final var smaller = Math.max(capacity / 2, recordLength);
-                if (smaller <= inputCapacity || smaller >= capacity) {
-                    if (inputHi < inputCapacity) {
-                        return;
-                    }
-                    throw e;
-                }
-                capacity = smaller;
+                // the buffer is full of what its header calls a whole record, and the engine wants more
+                throw new SSLException("no room under the memory limit for the TLS input buffer to grow");
             }
         }
     }
@@ -832,8 +873,8 @@ public final class JavaTlsServerSocket implements Socket {
             } else if (stage(needed)) {
                 resetBufferToPointer(unwrapOutputBuffer, stagedPtr, stagedCapacity);
             } else {
-                // The memory limit refuses the staging buffer. The record goes through a buffer on the Java heap, and
-                // what the caller has no room for is staged in the room that the record gives back.
+                // The memory limit has no room to spare for the staging buffer. The record goes through a buffer on
+                // the Java heap, and what the caller has no room for is staged in the room that the record gives back.
                 destination = ByteBuffer.allocate(needed);
             }
             final var offered = destination.remaining();
@@ -977,7 +1018,7 @@ public final class JavaTlsServerSocket implements Socket {
     /**
      * Makes room for {@code size} bytes of plaintext in the staging buffer, which is empty.
      *
-     * @return false when the memory limit refuses the room; the staging buffer is then gone
+     * @return false when the memory limit has no room to spare for it; the staging buffer is then gone
      */
     private boolean stage(int size) {
         stagedLo = 0;
@@ -985,14 +1026,13 @@ public final class JavaTlsServerSocket implements Socket {
         if (stagedCapacity < size) {
             stagedPtr = Unsafe.free(stagedPtr, stagedCapacity, MemoryTag.NATIVE_TLS_RSS);
             stagedCapacity = 0;
-            try {
-                stagedPtr = Unsafe.malloc(size, MemoryTag.NATIVE_TLS_RSS);
-            } catch (CairoException e) {
-                // the input buffer may hold more than the records in it take
+            stagedPtr = growWithRoomToSpare(0, 0, size);
+            if (stagedPtr == 0) {
+                // the input and output buffers may hold more than their bytes take
                 trimInput(true);
-                try {
-                    stagedPtr = Unsafe.malloc(size, MemoryTag.NATIVE_TLS_RSS);
-                } catch (CairoException e2) {
+                trimOutput();
+                stagedPtr = growWithRoomToSpare(0, 0, size);
+                if (stagedPtr == 0) {
                     return false;
                 }
             }
@@ -1015,6 +1055,7 @@ public final class JavaTlsServerSocket implements Socket {
         final var rest = size - taken;
         if (rest > 0) {
             trimInput(true);
+            trimOutput();
             stagedPtr = Unsafe.malloc(rest, MemoryTag.NATIVE_TLS_RSS);
             stagedCapacity = rest;
             Unsafe.copyMemory(plaintext, Unsafe.BYTE_OFFSET + taken, null, stagedPtr, rest);
@@ -1028,7 +1069,7 @@ public final class JavaTlsServerSocket implements Socket {
      */
     private void trimBuffers() {
         trimInput(false);
-        trimStagedPlaintext();
+        trimStagedPlaintext(false);
         trimOutput();
         if (unackedPlainLo == unackedPlainHi) {
             unackedPlainPtr = Unsafe.free(unackedPlainPtr, unackedPlainCapacity, MemoryTag.NATIVE_TLS_RSS);
@@ -1065,12 +1106,15 @@ public final class JavaTlsServerSocket implements Socket {
         outputCapacity = outputSize;
     }
 
-    private void trimStagedPlaintext() {
+    /**
+     * @param isForced true takes everything but the pending bytes, however little that is
+     */
+    private void trimStagedPlaintext(boolean isForced) {
         final var pending = stagedHi - stagedLo;
         if (pending == 0) {
             stagedPtr = Unsafe.free(stagedPtr, stagedCapacity, MemoryTag.NATIVE_TLS_RSS);
             stagedCapacity = 0;
-        } else if (isWorthTrimming(pending, stagedCapacity)) {
+        } else if (isForced ? pending < stagedCapacity : isWorthTrimming(pending, stagedCapacity)) {
             stagedPtr = moveToOwnBlock(stagedPtr, stagedCapacity, stagedLo, pending);
             stagedCapacity = pending;
         } else {
@@ -1092,17 +1136,21 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
-     * Encrypts one record behind the unsent ones, in as much room as the engine asks for. When the memory limit
-     * refuses that room, the record is a short one.
+     * Encrypts one record behind the unsent ones, in as much room as the engine asks for. When the memory limit has
+     * no room to spare for that, the record is a short one.
      */
     private SSLEngineResult wrap(ByteBuffer source) throws SSLException {
         // the engine refuses less room than its packet size, however short the record is
         var room = Math.min(initialBufferCapacity, MAX_RECORD_BYTES);
         for (; ; ) {
-            try {
-                reserveOutput(room);
-            } catch (CairoException e) {
-                return wrapShortRecord(source);
+            final var needed = outputSize + room;
+            if (outputCapacity < needed) {
+                final var ptr = growWithRoomToSpare(outputPtr, outputCapacity, needed);
+                if (ptr == 0) {
+                    return wrapShortRecord(source);
+                }
+                outputPtr = ptr;
+                outputCapacity = needed;
             }
             resetBufferToPointer(wrapOutputBuffer, outputPtr + outputSize, outputCapacity - outputSize);
             final var offered = wrapOutputBuffer.remaining();
@@ -1154,19 +1202,19 @@ public final class JavaTlsServerSocket implements Socket {
     /**
      * Encrypts one record of the caller's plaintext. An encrypted record cannot be taken back, and when the socket
      * does not take it whole, {@link #send(long, int)} keeps a copy of its plaintext. So the room for that copy comes
-     * first, and the room for the record next, in {@link #wrap(ByteBuffer)}. When the memory limit refuses either,
-     * the record is a short one, with a short copy.
+     * first, and the room for the record next, in {@link #wrap(ByteBuffer)}. When the memory limit has no room to spare
+     * for either, the record is a short one, with a short copy.
      */
     private SSLEngineResult wrapPlaintext(long ptr, int len) throws SSLException {
         assert unackedPlainLo == unackedPlainHi;
         resetBufferToPointer(wrapInputBuffer, ptr, len);
         final var copySize = Math.min(len, MAX_RECORD_PLAINTEXT_BYTES);
         if (unackedPlainCapacity < copySize) {
-            try {
-                unackedPlainPtr = Unsafe.realloc(unackedPlainPtr, unackedPlainCapacity, copySize, MemoryTag.NATIVE_TLS_RSS);
-            } catch (CairoException e) {
+            final var copyPtr = growWithRoomToSpare(unackedPlainPtr, unackedPlainCapacity, copySize);
+            if (copyPtr == 0) {
                 return wrapShortRecord(wrapInputBuffer);
             }
+            unackedPlainPtr = copyPtr;
             unackedPlainCapacity = copySize;
         }
         return wrap(wrapInputBuffer);
@@ -1179,8 +1227,9 @@ public final class JavaTlsServerSocket implements Socket {
      * plaintext: twice the plaintext and {@value #MAX_RECORD_OVERHEAD_BYTES} bytes.
      */
     private SSLEngineResult wrapShortRecord(ByteBuffer source) throws SSLException {
-        // the input buffer may hold more than the records in it take, and the output buffer has grown for the engine
+        // the buffers may hold more than their bytes take, and the output buffer may have grown for the engine
         trimInput(true);
+        trimStagedPlaintext(true);
         trimOutput();
         final var length = Math.min(source.remaining(), MAX_SHORT_RECORD_PLAINTEXT_BYTES);
         if (length > 0) {

@@ -3131,9 +3131,10 @@ public class JavaTlsServerSocketFuzzTest {
         static final int ENDING_CLOSE = 0;
         static final int ENDING_CLOSE_CLEAN = 1;
         static final int ENDING_SHUTDOWN = 2;
-        // The room send() takes for a full record: the record and the copy of its plaintext. With less it sends
-        // records of 2 KiB.
-        static final int FULL_RECORDS_HEADROOM = 16_709 + MAX_RECORD_PLAINTEXT;
+        // The room with which send() makes a full record: room for the record, for the copy of its plaintext, and for
+        // the least that the calls of a connection take together, which is a record on its way in, the answer to a
+        // key update and a record of 2 KiB on its way out with its copy. With less it sends records of 2 KiB.
+        static final int FULL_RECORDS_HEADROOM = 16_709 + MAX_RECORD_PLAINTEXT + 16_709 + 325 + 2 * 2_048 + 325;
         static final int MAX_HEADROOM = 80 * 1024;
         // Enough for recv() of any record: the record, which may be a full one, and 1 KiB to spare for what a
         // handshake still owes. send() gets by with far less.
