@@ -24,6 +24,8 @@
 
 package io.questdb;
 
+import io.questdb.tls.ServerTlsConfiguration;
+import io.questdb.tls.TlsFactoryProviderFactory;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -86,6 +88,11 @@ import io.questdb.network.NetworkFacade;
 import io.questdb.network.NetworkFacadeImpl;
 import io.questdb.network.SelectFacade;
 import io.questdb.network.SelectFacadeImpl;
+import io.questdb.replication.ChecksumMode;
+import io.questdb.replication.ReplicationConfiguration;
+import io.questdb.replication.ReplicationConfigurationImpl;
+import io.questdb.replication.ReplicationRole;
+import io.questdb.replication.store.ObjectStoreSettings;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentCacheConfiguration;
 import io.questdb.std.CpuTopology;
@@ -457,6 +464,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final MemoryConfiguration memoryConfiguration;
     private final int metadataStringPoolCapacity;
     private final MetricsConfiguration metricsConfiguration = new PropMetricsConfiguration();
+    private final ReplicationConfigurationImpl replicationConfiguration = new ReplicationConfigurationImpl();
     private final boolean metricsEnabled;
     private final String metricsPersistExclude;
     private final boolean metricsPersistEnabled;
@@ -732,6 +740,11 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final long telemetryDbSizeEstimateTimeout;
     private final boolean telemetryDisableCompletely;
     private final CharSequence tempRenamePendingTablePrefix;
+    private final ServerTlsConfiguration globalTlsConfig;
+    private final ServerTlsConfiguration httpMinTlsConfig;
+    private final ServerTlsConfiguration httpTlsConfig;
+    private final ServerTlsConfiguration lineTcpTlsConfig;
+    private final ServerTlsConfiguration pgTlsConfig;
     private final int textAnalysisMaxLines;
     private final TextConfiguration textConfiguration = new PropTextConfiguration();
     private final int textLexerStringPoolCapacity;
@@ -1119,6 +1132,8 @@ public class PropServerConfiguration implements ServerConfiguration {
                 memoryUsageLogInterval
         );
         this.isReadOnlyInstance = getBoolean(properties, env, PropertyKey.READ_ONLY_INSTANCE, false);
+        // Parsed early: the primary role changes the defaults of cairo.wal.segment.rollover.size and cairo.commit.mode.
+        parseReplicationConfiguration(properties, env);
         this.isQueryTracingEnabled = getBoolean(properties, env, PropertyKey.QUERY_TRACING_ENABLED, false);
         this.cairoMetadataCacheSnapshotOrdered = getBoolean(properties, env, PropertyKey.CAIRO_METADATA_CACHE_SNAPSHOT_ORDERED, true);
         this.cairoTableRegistryAutoReloadFrequency = getMillis(properties, env, PropertyKey.CAIRO_TABLE_REGISTRY_AUTO_RELOAD_FREQUENCY, 500);
@@ -1142,7 +1157,14 @@ public class PropServerConfiguration implements ServerConfiguration {
         this.walSupported = getBoolean(properties, env, PropertyKey.CAIRO_WAL_SUPPORTED, true);
         walApplyEnabled = getBoolean(properties, env, PropertyKey.CAIRO_WAL_APPLY_ENABLED, true);
         this.walSegmentRolloverRowCount = getLong(properties, env, PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_ROW_COUNT, 200_000);
-        this.walSegmentRolloverSize = getLongSize(properties, env, PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE, 50 * Numbers.SIZE_1MB);
+        // As in QuestDB Enterprise, a primary rolls WAL segments at 2 MiB unless the setting is explicit: a closed
+        // segment uploads in full and an open one keeps its upload pending, so small segments bound the work per upload.
+        this.walSegmentRolloverSize = getLongSize(
+                properties,
+                env,
+                PropertyKey.CAIRO_WAL_SEGMENT_ROLLOVER_SIZE,
+                replicationConfiguration.getRole() == ReplicationRole.PRIMARY ? 2 * Numbers.SIZE_1MB : 50 * Numbers.SIZE_1MB
+        );
         if ((this.walSegmentRolloverSize != 0) && (this.walSegmentRolloverSize < 1024)) {  // 1KiB segments minimum
             throw CairoException.critical(0).put("cairo.wal.segment.rollover.size must be 0 (disabled) or >= 1024 (1KiB)");
         }
@@ -1860,7 +1882,9 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.exportWorkerSleepTimeout = getMillis(properties, env, PropertyKey.EXPORT_WORKER_SLEEP_TIMEOUT, 10);
             this.exportWorkerYieldThreshold = getLong(properties, env, PropertyKey.EXPORT_WORKER_YIELD_THRESHOLD, 1000);
 
-            // Enterprise overrides this default when replication is configured, but an explicit cairo.commit.mode wins over both.
+            // Replication leaves the default alone, as QuestDB Enterprise does. Set cairo.commit.mode=adaptive on every
+            // node that can become primary: a primary then uploads only what is durable locally, so a power loss cannot
+            // leave its log behind the object store.
             this.commitMode = getCommitMode(properties, env, PropertyKey.CAIRO_COMMIT_MODE, CommitMode.toString(CommitMode.DEFAULT));
             this.commitModeAdaptiveDowngrade = getBoolean(properties, env, PropertyKey.CAIRO_COMMIT_MODE_ADAPTIVE_DOWNGRADE, false);
             if (commitModeAdaptiveDowngrade && commitMode != CommitMode.NOSYNC) {
@@ -1872,6 +1896,10 @@ public class PropServerConfiguration implements ServerConfiguration {
                                 + PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=nosync [mode="
                                 + CommitMode.toString(commitMode) + ']'
                 );
+            }
+            if (replicationConfiguration.getRole().isEnabled() && !CommitMode.isPowerLossDurable(commitMode)) {
+                log.advisory().$("replication runs with cairo.commit.mode=").$(CommitMode.toString(commitMode))
+                        .$(": a power loss can leave a primary behind the object store; set cairo.commit.mode=adaptive on every node that can become primary").$();
             }
             this.adaptiveEpochIntervalMs = getMillis(properties, env, PropertyKey.CAIRO_ADAPTIVE_EPOCH_INTERVAL, 60000);
             this.adaptiveEpochMaxRows = getLong(properties, env, PropertyKey.CAIRO_ADAPTIVE_EPOCH_MAX_ROWS, 5_000_000);
@@ -2790,6 +2818,40 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.buildInformation = buildInformation;
             this.binaryEncodingMaxLength = getInt(properties, env, PropertyKey.BINARYDATA_ENCODING_MAXLENGTH, 32768);
         }
+        final ServerTlsConfiguration.GetStringFn getStringFn = this::getString;
+        this.globalTlsConfig = ServerTlsConfiguration.parse(
+                properties, env, installRoot,
+                PropertyKey.TLS_ENABLED, PropertyKey.TLS_CERT_PATH, PropertyKey.TLS_PRIVATE_KEY_PATH,
+                ServerTlsConfiguration.DISABLED, getStringFn
+        );
+        this.httpTlsConfig = ServerTlsConfiguration.parse(
+                properties, env, installRoot,
+                PropertyKey.HTTP_TLS_ENABLED, PropertyKey.HTTP_TLS_CERT_PATH, PropertyKey.HTTP_TLS_PRIVATE_KEY_PATH,
+                globalTlsConfig, getStringFn
+        );
+        this.httpMinTlsConfig = ServerTlsConfiguration.parse(
+                properties, env, installRoot,
+                PropertyKey.HTTP_MIN_TLS_ENABLED, PropertyKey.HTTP_MIN_TLS_CERT_PATH, PropertyKey.HTTP_MIN_TLS_PRIVATE_KEY_PATH,
+                globalTlsConfig, getStringFn
+        );
+        this.lineTcpTlsConfig = ServerTlsConfiguration.parse(
+                properties, env, installRoot,
+                PropertyKey.LINE_TCP_TLS_ENABLED, PropertyKey.LINE_TCP_TLS_CERT_PATH, PropertyKey.LINE_TCP_TLS_PRIVATE_KEY_PATH,
+                globalTlsConfig, getStringFn
+        );
+        this.pgTlsConfig = ServerTlsConfiguration.parse(
+                properties, env, installRoot,
+                PropertyKey.PG_TLS_ENABLED, PropertyKey.PG_TLS_CERT_PATH, PropertyKey.PG_TLS_PRIVATE_KEY_PATH,
+                globalTlsConfig, getStringFn
+        );
+        if (globalTlsConfig.isEnabled() || httpTlsConfig.isEnabled() || httpMinTlsConfig.isEnabled()
+                || lineTcpTlsConfig.isEnabled() || pgTlsConfig.isEnabled()) {
+            if (!(fpf instanceof TlsFactoryProviderFactory)) {
+                throw new ServerConfigurationException(
+                        "TLS is enabled but server was started without TLS support. Use io.questdb.tls.TlsServerMain as the entry point."
+                );
+            }
+        }
         this.ilpProtoTransports = initIlpTransport();
         this.acceptingWrites = initAcceptingWrites();
         this.allowTableRegistrySharedWrite = getBoolean(properties, env, PropertyKey.DEBUG_ALLOW_TABLE_REGISTRY_SHARED_WRITE, false);
@@ -2934,6 +2996,11 @@ public class PropServerConfiguration implements ServerConfiguration {
     @Override
     public PublicPassthroughConfiguration getPublicPassthroughConfiguration() {
         return publicPassthroughConfiguration;
+    }
+
+    @Override
+    public ReplicationConfiguration getReplicationConfiguration() {
+        return replicationConfiguration;
     }
 
     @Override
@@ -3320,20 +3387,19 @@ public class PropServerConfiguration implements ServerConfiguration {
         throw ServerConfigurationException.forInvalidKey(key.getPropertyPath(), mode);
     }
 
-    // The enterprise version needs to add tcps and https
     private String initIlpTransport() {
         StringSink sink = Misc.getThreadLocalSink();
         sink.put('[');
         boolean addComma = false;
         if (lineTcpEnabled) {
             addComma = true;
-            sink.put("\"tcp\"");
+            sink.put(lineTcpTlsConfig.isEnabled() ? "\"tcps\"" : "\"tcp\"");
         }
         if (lineHttpEnabled && httpServerEnabled) {
             if (addComma) {
                 sink.put(", ");
             }
-            sink.put("\"http\"");
+            sink.put(httpTlsConfig.isEnabled() ? "\"https\"" : "\"http\"");
             addComma = true;
         }
         if (lineUdpEnabled) {
@@ -3344,6 +3410,134 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
         sink.put(']');
         return sink.toString();
+    }
+
+    private void parseReplicationConfiguration(
+            Properties properties,
+            @Nullable Map<String, String> env
+    ) throws ServerConfigurationException {
+        final ReplicationConfigurationImpl c = replicationConfiguration;
+        final String roleText = getString(properties, env, PropertyKey.REPLICATION_ROLE, ReplicationRole.NONE.getConfigName());
+        final ReplicationRole role = ReplicationRole.fromConfig(roleText);
+        if (role == null) {
+            throw new ServerConfigurationException("invalid configuration value [key=" + PropertyKey.REPLICATION_ROLE.getPropertyPath()
+                    + ", value=" + roleText + "], expected one of: none, primary, replica");
+        }
+        c.setRole(role);
+        final String store = getString(properties, env, PropertyKey.REPLICATION_OBJECT_STORE, null);
+        c.setObjectStore(store == null || store.isEmpty() ? null : store);
+        if (role.isEnabled()) {
+            if (isReadOnlyInstance) {
+                throw new ServerConfigurationException(PropertyKey.REPLICATION_ROLE.getPropertyPath() + '=' + role.getConfigName()
+                        + " cannot be combined with " + PropertyKey.READ_ONLY_INSTANCE.getPropertyPath()
+                        + "=true; a replica refuses writes by itself");
+            }
+            if (c.getObjectStore() == null) {
+                throw new ServerConfigurationException(PropertyKey.REPLICATION_OBJECT_STORE.getPropertyPath()
+                        + " must be set when " + PropertyKey.REPLICATION_ROLE.getPropertyPath() + '=' + role.getConfigName());
+            }
+            try {
+                ObjectStoreSettings.parse(c.getObjectStore());
+            } catch (IllegalArgumentException e) {
+                // the message names the offending part, never a value: the string may carry secrets
+                throw new ServerConfigurationException("invalid " + PropertyKey.REPLICATION_OBJECT_STORE.getPropertyPath() + ": " + e.getMessage());
+            }
+        }
+        c.setMaxConcurrentRequests(intInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_MAX_CONCURRENT, c.getMaxConcurrentRequests(), 1, 4096));
+        c.setRetryAttempts(intInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_RETRY_ATTEMPTS, c.getRetryAttempts(), 0, 1000));
+        c.setRetryInterval(millisInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_RETRY_INTERVAL, c.getRetryInterval(), 0, Micros.HOUR_MICROS / 1000));
+        c.setThrottleWindowDuration(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_THROTTLE_WINDOW_DURATION, c.getThrottleWindowDuration(), 0, Micros.HOUR_MICROS / 1000));
+        c.setThrottleNonData(getBoolean(properties, env, PropertyKey.REPLICATION_PRIMARY_THROTTLE_NON_DATA, c.isThrottleNonData()));
+        c.setSequencerPartTxnCount(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_SEQUENCER_PART_TXN_COUNT, c.getSequencerPartTxnCount(), 1, 10_000_000));
+        c.setCompressionThreads(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_COMPRESSION_THREADS, c.getCompressionThreads(), 1, 1024));
+        c.setCompressionLevel(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_COMPRESSION_LEVEL, c.getCompressionLevel(), -7, 22));
+        final String checksumText = getString(properties, env, PropertyKey.REPLICATION_PRIMARY_CHECKSUM, c.getChecksumMode().getConfigName());
+        final ChecksumMode checksumMode = ChecksumMode.fromConfig(checksumText);
+        if (checksumMode == null) {
+            throw new ServerConfigurationException("invalid configuration value [key=" + PropertyKey.REPLICATION_PRIMARY_CHECKSUM.getPropertyPath()
+                    + ", value=" + checksumText + "], expected one of: service-dependent, never, always");
+        }
+        c.setChecksumMode(checksumMode);
+        c.setKeepaliveInterval(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_KEEPALIVE_INTERVAL, c.getKeepaliveInterval(), 100, Micros.HOUR_MICROS / 1000));
+        final String indexThrottle = getString(properties, env, PropertyKey.REPLICATION_PRIMARY_INDEX_UPLOAD_THROTTLE_INTERVAL, "");
+        if (indexThrottle != null && !indexThrottle.isEmpty()) {
+            c.setIndexUploadThrottleInterval(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_INDEX_UPLOAD_THROTTLE_INTERVAL, -1, 0, Micros.HOUR_MICROS / 1000));
+        }
+        c.setReplicaPollInterval(millisInRange(properties, env, PropertyKey.REPLICATION_REPLICA_POLL_INTERVAL, c.getReplicaPollInterval(), 10, Micros.HOUR_MICROS / 1000));
+        c.setRequestBufferSize(intInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_BUFFER_SIZE, c.getRequestBufferSize(), 1024, 64 * 1024 * 1024));
+        c.setSummaryInterval(millisInRange(properties, env, PropertyKey.REPLICATION_SUMMARY_INTERVAL, c.getSummaryInterval(), 0, 24 * Micros.HOUR_MICROS / 1000));
+        c.setMetricsPerTable(getBoolean(properties, env, PropertyKey.REPLICATION_METRICS_PER_TABLE, c.isMetricsPerTable()));
+        c.setMetricsDroppedTablePollCount(intInRange(properties, env, PropertyKey.REPLICATION_METRICS_DROPPED_TABLE_POLL_COUNT, c.getMetricsDroppedTablePollCount(), 0, 1_000_000));
+        c.setMaxBatchSizeFast(intInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_MAX_BATCH_SIZE_FAST, c.getMaxBatchSizeFast(), 1, 4096));
+        c.setMaxBatchSizeSlow(intInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_MAX_BATCH_SIZE_SLOW, c.getMaxBatchSizeSlow(), 1, 4096));
+        c.setRequestBaseTimeout(millisInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_BASE_TIMEOUT, c.getRequestBaseTimeout(), 100, Micros.HOUR_MICROS / 1000));
+        c.setMinThroughput(longInRange(properties, env, PropertyKey.REPLICATION_REQUESTS_MIN_THROUGHPUT, c.getMinThroughput(), 1, Long.MAX_VALUE));
+        c.setCleanerEnabled(getBoolean(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_ENABLED, c.isCleanerEnabled()));
+        c.setCleanerInterval(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_INTERVAL, c.getCleanerInterval(), 1_000, 24 * Micros.HOUR_MICROS / 1000));
+        c.setCleanerCheckpointSource(getBoolean(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_CHECKPOINT_SOURCE, c.isCleanerCheckpointSource()));
+        c.setCleanerBackupWindowCount(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_BACKUP_WINDOW_COUNT, c.getCleanerBackupWindowCount(), 1, 100_000));
+        // Derived from the request concurrency, as in Enterprise, unless set: one delete task per 32 allowed requests.
+        final int derivedDeleteConcurrency = Math.max(4, Math.min(32, c.getMaxConcurrentRequests() / 32));
+        c.setCleanerDeleteConcurrency(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_DELETE_CONCURRENCY, derivedDeleteConcurrency, 4, 32));
+        final String maxRps = getString(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_MAX_REQUESTS_PER_SECOND, "");
+        if (maxRps != null && !maxRps.isEmpty()) {
+            c.setCleanerMaxRequestsPerSecond(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_MAX_REQUESTS_PER_SECOND, -1, 0, 10_000));
+        }
+        c.setCleanerProgressWriteInterval(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_PROGRESS_WRITE_INTERVAL, c.getCleanerProgressWriteInterval(), 100, 60_000));
+        c.setCleanerDroppedTableCooloff(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_DROPPED_TABLE_COOLOFF, c.getCleanerDroppedTableCooloff(), 0, Long.MAX_VALUE / 1000));
+        c.setCleanerRetryAttempts(intInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_RETRY_ATTEMPTS, c.getCleanerRetryAttempts(), 0, 100));
+        c.setCleanerRetryInterval(millisInRange(properties, env, PropertyKey.REPLICATION_PRIMARY_CLEANER_RETRY_INTERVAL, c.getCleanerRetryInterval(), 0, 300_000));
+        c.setCheckpointHistoryEnabled(getBoolean(properties, env, PropertyKey.CHECKPOINT_HISTORY_ENABLED, c.isCheckpointHistoryEnabled()));
+        c.setCheckpointHistoryKeepCount(intInRange(properties, env, PropertyKey.CHECKPOINT_HISTORY_KEEP_COUNT, c.getCheckpointHistoryKeepCount(), 1, 1_000_000));
+        c.setCheckpointHistoryLongRetryInterval(millisInRange(properties, env, PropertyKey.CHECKPOINT_HISTORY_LONG_RETRY_INTERVAL, c.getCheckpointHistoryLongRetryInterval(), 100, 24 * Micros.HOUR_MICROS / 1000));
+    }
+
+    private int intInRange(
+            Properties properties,
+            @Nullable Map<String, String> env,
+            ConfigPropertyKey key,
+            int defaultValue,
+            int min,
+            int max
+    ) throws ServerConfigurationException {
+        final int value = getInt(properties, env, key, defaultValue);
+        if (value < min || value > max) {
+            throw new ServerConfigurationException("configuration value out of range [key=" + key.getPropertyPath()
+                    + ", value=" + value + ", min=" + min + ", max=" + max + ']');
+        }
+        return value;
+    }
+
+    private long longInRange(
+            Properties properties,
+            @Nullable Map<String, String> env,
+            ConfigPropertyKey key,
+            long defaultValue,
+            long min,
+            long max
+    ) throws ServerConfigurationException {
+        final long value = getLong(properties, env, key, defaultValue);
+        if (value < min || value > max) {
+            throw new ServerConfigurationException("configuration value out of range [key=" + key.getPropertyPath()
+                    + ", value=" + value + ", min=" + min + ", max=" + max + ']');
+        }
+        return value;
+    }
+
+    private long millisInRange(
+            Properties properties,
+            @Nullable Map<String, String> env,
+            ConfigPropertyKey key,
+            long defaultValue,
+            long min,
+            long max
+    ) throws ServerConfigurationException {
+        final long value = getMillis(properties, env, key, defaultValue);
+        if (value < min || value > max) {
+            throw new ServerConfigurationException("configuration value out of range [key=" + key.getPropertyPath()
+                    + ", value=" + value + "ms, min=" + min + "ms, max=" + max + "ms]");
+        }
+        return value;
     }
 
     private boolean isPropertyExplicitlySet(Properties properties, @Nullable Map<String, String> env, ConfigPropertyKey key) {

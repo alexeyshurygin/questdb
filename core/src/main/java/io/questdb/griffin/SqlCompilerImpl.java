@@ -3535,6 +3535,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // not rewrite them, so they stay parquet and remain readable either way.
             }
             if (!isCancel) {
+                if (walFlag != TableUtils.TABLE_TYPE_WAL && !engine.isConversionToNonWalAllowed(tableToken)) {
+                    throw SqlException.$(pos, "cannot convert a replicated table to non-WAL, drop and create the table again instead");
+                }
                 validateAlterTableSetType(pos, tableToken);
             }
 

@@ -2754,7 +2754,24 @@ public class CairoEngine implements Closeable, WriterSource {
         return LocalDurabilityPolicy.resolveCommitMode(configuration.getCommitMode(), localDurabilityPolicy);
     }
 
-    public Lock getRoleSwitchReadLock() {
+    /**
+     * Replication: keeps the local table id generator above an id the primary chose, so that a later
+     * local CREATE never reuses it.
+     */
+    public void advanceTableIdTo(long minTableId) {
+        tableIdGenerator.ensureAtLeast(minTableId);
+    }
+
+    /**
+     * Replication: whether a WAL table may be converted to non-WAL on this node. A replicated node
+     * refuses it for the tables it replicates: the conversion deletes the WAL and the sequencer that
+     * the object store and the replicas continue from.
+     */
+    public boolean isConversionToNonWalAllowed(TableToken tableToken) {
+        return true;
+    }
+
+        public Lock getRoleSwitchReadLock() {
         return roleSwitchReadLock;
     }
 

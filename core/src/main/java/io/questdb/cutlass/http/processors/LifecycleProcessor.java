@@ -104,6 +104,9 @@ public class LifecycleProcessor implements HttpRequestHandler, HttpRequestProces
             // No pending serialisation: nothing to resume.
             return;
         }
+        // Send the rest of the header or chunk that a short write left in the response buffer before
+        // the serializer writes to the buffer again.
+        context.resumeResponseSend();
         resumeSnapshot(context.getChunkedResponse(), state);
     }
 
@@ -311,15 +314,13 @@ public class LifecycleProcessor implements HttpRequestHandler, HttpRequestProces
             }
         }
 
-        // All phases complete: close the chunked transfer. Keep snapshot non-null until the terminal
-        // sendChunk(true) actually returns, so a PeerIsSlowToReadException park on this final flush
-        // re-enters here via resumeSend (which early-returns on a null snapshot) and re-issues the
-        // flush until it succeeds, instead of stranding the buffered terminal chunk until idle-timeout.
-        // Mirrors the header-guard's state-before-side-effect discipline and the JSON query processor's
-        // resumable terminal state.
+        // All phases complete: close the chunked transfer. Set terminalFlushed before sendChunk(true): if
+        // a slow reader parks the final flush, resumeSend() sends the rest of it through
+        // resumeResponseSend(), and a second sendChunk(true) would send a second end-of-stream marker.
+        // snapshot stays non-null until here, so resumeSend() re-enters after a park and clears it.
         if (!state.terminalFlushed) {
-            response.sendChunk(true);
             state.terminalFlushed = true;
+            response.sendChunk(true);
         }
         state.snapshot = null;
     }
@@ -349,8 +350,8 @@ public class LifecycleProcessor implements HttpRequestHandler, HttpRequestProces
         // subclass) passed to the header-extra hook. Held alongside the base snapshot the loop iterates.
         Object holder;
         LifecycleSnapshot snapshot;
-        // Set once the terminal sendChunk(true) has actually returned. Keeps snapshot non-null while
-        // the terminal flush is parked on a slow reader so a resume re-issues exactly that flush.
+        // True once the serializer has issued the terminal sendChunk(true). If a slow reader parks that
+        // flush, resumeSend() completes it by draining the response buffer instead of issuing it again.
         boolean terminalFlushed;
 
         @TestOnly
