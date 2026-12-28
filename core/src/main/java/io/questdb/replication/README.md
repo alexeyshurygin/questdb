@@ -206,7 +206,7 @@ them.
    (or 20 keepalive intervals, or the time a request may take with all its
    retries, if longer), the lease is left to lapse, so a node that replicates
    nothing does not stay the writable primary. The flush before a new primary
-   opens writes has ten times as long for each table. A lapsed primary becomes
+   opens writes has ten times that limit for each table. A lapsed primary becomes
    writable again by itself, and only through an index write the store accepts:
    the store accepts it only if no other node wrote the index in between. If one
    did, the node fences itself and leaves the store as that node wrote it. A
@@ -330,33 +330,34 @@ Every node records its checkpoints in `_checkpoints/<instance id>` when
 `CHECKPOINT RELEASE` runs (`checkpoint.history.*`). On the primary, the WAL
 cleaner (`replication.primary.cleaner.*`) looks at the newest
 `replication.primary.cleaner.backup.window.count` checkpoints of every instance
-that recorded at least that many, and deletes a table's history up to the
-oldest of them, raising the table's first transaction in the index before it
-deletes anything. The last transaction log part before the new first transaction
-stays until the next cleaning of the table, without its WAL data, for a node that
-ends there to compare its history with (guardrail 9). Each record names the table's history by its create timestamp,
-not only by its directory: a table converted to non-WAL and back numbers its
-transactions from 1 again, and a checkpoint of the old history covers nothing of
-the new one. A history that one of those checkpoints does not hold keeps
-everything. The cleaner deletes dropped tables after
-`replication.primary.cleaner.dropped.table.cooloff`. Until an instance records
-that many checkpoints, nothing is cleaned: a store whose nodes never run
-`CHECKPOINT RELEASE` grows without limit. An instance that is gone keeps
-holding history back until its `_checkpoints/<instance id>` object is deleted
-by hand. Records written before this version have no create timestamp and cover no
+that recorded at least that many, and deletes a table's history up to the oldest
+of them, raising the table's first transaction in the index before it deletes
+anything. The last transaction log part before the new first transaction stays
+until the next cleaning of the table, without its WAL data, for a node that ends
+there to compare its history with (guardrail 9). Each record names the table's
+history by its create timestamp, not only by its directory: a table converted to
+non-WAL and back numbers its transactions from 1 again, and a checkpoint of the
+old history covers nothing of the new one. A history that one of those
+checkpoints does not hold keeps everything. The cleaner deletes dropped tables
+after `replication.primary.cleaner.dropped.table.cooloff`. Until an instance
+records that many checkpoints, nothing is cleaned: a store whose nodes never run
+`CHECKPOINT RELEASE` grows without limit. An instance that is gone keeps holding
+history back until its `_checkpoints/<instance id>` object is deleted by hand.
+Records written before this version have no create timestamp and cover no
 history: they hold everything back until newer checkpoints of the same instance
 push them out of the window. An earlier version cannot read the records of this
-one and ignores them, so upgrade the primary, whose cleaner reads them, first. Once the index no longer names the objects a run is about to delete,
-the cleaner lists them in `_deletes/<instance id>` and deletes that list when
-they are all gone. A deletion that fails, or that a stop cuts short, stays on
-the list: the next run retries it, and so does the first cleaner run of the
-next primary, whichever node that is, provided its cleaner is enabled. That run
-also deletes the lists of earlier instances once its own list covers them. The
-list is written only after the index commit has landed, so it never names an
-object that an index still names. If that write fails, the run deletes nothing
-and keeps the objects in memory for the next run; a stop, a crash or a failover
-before that run leaves them in the store, named by no index and no list, and so
-does a crash between the index commit and the list write.
+one and ignores them, so upgrade the primary, whose cleaner reads them, first.
+Once the index no longer names the objects a run is about to delete, the cleaner
+lists them in `_deletes/<instance id>` and deletes that list when they are all
+gone. A deletion that fails, or that a stop cuts short, stays on the list: the
+next run retries it, and so does the first cleaner run of the next primary,
+whichever node that is, provided its cleaner is enabled. That run also deletes
+the lists of earlier instances once its own list covers them. The list is
+written only after the index commit has landed, so it never names an object that
+an index still names. If that write fails, the run deletes nothing and keeps the
+objects in memory for the next run; a stop, a crash or a failover before that
+run leaves them in the store, named by no index and no list, and so does a crash
+between the index commit and the list write.
 
 A store that an earlier version cleaned lacks that part until its next cleaning.
 Nothing stored there tells a checkpoint copy that ends right before the retained
@@ -364,10 +365,10 @@ transactions from a node that ends there with a history of its own: such a node
 is accepted, with an advisory in the log. A node that went on past that point
 while the store has nothing newer is refused, even if it is the store's own
 primary. So stop the primary gracefully before the upgrade, which uploads
-everything it holds, and re-seed any former primary instead of restarting it. For
-a table that existed before replication the store never holds the transactions
-before the first replicated one: a copy that differs only in those is accepted
-too, and nothing in the store could show it.
+everything it holds, and re-seed any former primary instead of restarting it.
+For a table that existed before replication the store never holds the
+transactions before the first replicated one: a copy that differs only in those
+is accepted too, and nothing in the store could show it.
 
 ## Differences from QuestDB Enterprise
 
