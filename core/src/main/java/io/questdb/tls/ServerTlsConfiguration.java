@@ -49,7 +49,8 @@ public class ServerTlsConfiguration {
     /**
      * Reads the TLS settings of one listener on top of the global ones and checks that the certificate and the
      * key it ends up with, its own or inherited, are usable. A listener that is off opens no port, so it needs
-     * neither: its configuration keeps the TLS switch, with paths nobody checked.
+     * neither: its configuration keeps the TLS switch, with paths nobody checked. A read-only instance opens no
+     * ILP/TCP listener, whatever that listener's own switch says.
      */
     public static ServerTlsConfiguration parse(
             Properties properties,
@@ -69,7 +70,10 @@ public class ServerTlsConfiguration {
         // passing the inherited path as the default makes SHOW PARAMETERS list it under the listener's property
         final var certPath = ownCertPath != null ? ownCertPath : getString.get(properties, env, certKey, global.getCertPath());
         final var keyPath = ownKeyPath != null ? ownKeyPath : getString.get(properties, env, keyKey, global.getPrivateKeyPath());
-        if (!enabled || !Boolean.parseBoolean(getString.get(properties, env, listenerKey, "true"))) {
+        final var isListenerOn = Boolean.parseBoolean(getString.get(properties, env, listenerKey, "true"))
+                && !(listenerKey == PropertyKey.LINE_TCP_ENABLED
+                && Boolean.parseBoolean(getString.get(properties, env, PropertyKey.READ_ONLY_INSTANCE, "false")));
+        if (!enabled || !isListenerOn) {
             return new ServerTlsConfiguration(enabled, certPath, keyPath);
         }
         validatePathSet("certificate", certPath, ownCertPath != null, certKey, PropertyKey.TLS_CERT_PATH);

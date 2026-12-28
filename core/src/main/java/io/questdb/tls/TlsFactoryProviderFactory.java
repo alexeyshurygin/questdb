@@ -60,7 +60,10 @@ public class TlsFactoryProviderFactory implements FactoryProviderFactory {
         final var delegate = new FactoryProviderImpl(configuration);
         final var httpFactory = createSocketFactory(httpTlsConfig, configuration.getHttpServerConfiguration().isEnabled());
         final var httpMinFactory = createSocketFactory(httpMinTlsConfig, configuration.getHttpMinServerConfiguration().isEnabled());
-        final var lineFactory = createSocketFactory(lineTcpTlsConfig, configuration.getLineTcpReceiverConfiguration().isEnabled());
+        // ServerMain opens no ILP/TCP listener on a read-only instance
+        final var isLineTcpOn = configuration.getLineTcpReceiverConfiguration().isEnabled()
+                && !configuration.getCairoConfiguration().isReadOnlyInstance();
+        final var lineFactory = createSocketFactory(lineTcpTlsConfig, isLineTcpOn);
         final var pgFactory = createSocketFactory(pgTlsConfig, configuration.getPGWireConfiguration().isEnabled());
         return new TlsFactoryProvider(delegate, httpFactory, httpMinFactory, lineFactory, pgFactory);
     }

@@ -418,6 +418,30 @@ public class TlsServerTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testReadOnlyInstanceNeedsNoCertificateForIlp() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        // ILP/TCP has TLS and no certificate, and is not switched off: a read-only instance does not open it
+        writeConfiguration(
+                "readonly=true",
+                "tls.enabled=true",
+                "http.tls.cert.path=" + certPath,
+                "http.tls.private.key.path=" + keyPath,
+                "http.min.tls.cert.path=" + certPath,
+                "http.min.tls.private.key.path=" + keyPath,
+                "pg.tls.cert.path=" + certPath,
+                "pg.tls.private.key.path=" + keyPath,
+                "shared.network.worker.count=1"
+        );
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startTlsServer()) {
+                TestUtils.assertContains(httpsGet("/exec?query=SELECT%2042"), "\"dataset\":[[42]]");
+                Assert.assertEquals(readCertificate(certPath), servedCertificate(pgPort));
+                Assert.assertThrows(java.net.ConnectException.class, () -> new java.net.Socket("127.0.0.1", ilpPort).close());
+            }
+        });
+    }
+
+    @Test
     public void testStalledHandshakesDoNotBlockOtherClients() throws Exception {
         Assume.assumeTrue("openssl not available", opensslAvailable);
         assertMemoryLeak(() -> {

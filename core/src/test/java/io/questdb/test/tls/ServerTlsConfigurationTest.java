@@ -297,6 +297,35 @@ public class ServerTlsConfigurationTest {
     }
 
     @Test
+    public void testReadOnlyInstanceNeedsNoFilesForLineTcp() throws Exception {
+        // a read-only instance opens no ILP/TCP listener, whatever line.tcp.enabled says; it opens the others
+        TestUtils.assertMemoryLeak(() -> {
+            for (String listener : LISTENERS) {
+                final var props = ownFiles();
+                props.remove(listener + '.' + CERT);
+                props.remove(listener + '.' + KEY);
+                final var message = notSetMessage(listener, CERT);
+                for (String value : new String[]{"false", "", "yes"}) {
+                    props.setProperty("readonly", value);
+                    assertRejected(message, NO_ENV, props);
+                }
+                for (String value : new String[]{"true", " TRUE "}) {
+                    props.setProperty("readonly", value);
+                    if (listener.equals("line.tcp")) {
+                        assertTrue(parse(NO_ENV, props).get(listener).isEnabled());
+                        props.setProperty("line.tcp.enabled", "true");
+                        parse(NO_ENV, props);
+                    } else {
+                        assertRejected(message, NO_ENV, props);
+                    }
+                }
+                // the environment wins over server.conf
+                assertRejected(message, Map.of("QDB_READONLY", "false"), props);
+            }
+        });
+    }
+
+    @Test
     public void testRelativePathsResolveAgainstRootDirOnce() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final var workDir = Path.of("").toAbsolutePath();

@@ -250,6 +250,27 @@ public class TlsFactoryProviderTest {
     }
 
     @Test
+    public void testReadOnlyInstanceLoadsNoCertificateForLineTcp() throws Exception {
+        Assume.assumeTrue("openssl not available", opensslAvailable);
+        TestUtils.assertMemoryLeak(() -> {
+            final var tls = new ServerTlsConfiguration(true, certPath, keyPath);
+            final var fpf = new TlsFactoryProviderFactory(tls, tls, new ServerTlsConfiguration(true, null, null), tls);
+            final var props = new Properties();
+            props.setProperty("readonly", "true");
+            final var config = new PropServerConfiguration(
+                    root, props, null, LOG, new BuildInformationHolder(),
+                    FilesFacadeImpl.INSTANCE, MicrosecondClockImpl.INSTANCE, fpf
+            );
+            final var provider = fpf.getInstance(config, null, null);
+            assertSame(PlainSocketFactory.INSTANCE, provider.getLineSocketFactory());
+            assertTrue(provider.getHttpSocketFactory() instanceof JavaTlsServerSocketFactory);
+            assertTrue(provider.getHttpMinSocketFactory() instanceof JavaTlsServerSocketFactory);
+            assertTrue(provider.getPGWireSocketFactory() instanceof JavaTlsServerSocketFactory);
+            provider.close();
+        });
+    }
+
+    @Test
     public void testTlsDisabledReturnsPlainFactory() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final var fpf = new TlsFactoryProviderFactory(
