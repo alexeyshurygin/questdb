@@ -74,23 +74,32 @@ public class JavaTlsServerSocketFuzzTest {
     // the most plaintext one TLS record carries
     private static final int MAX_RECORD_PLAINTEXT = 16_384;
     private static final String BUFFER_SIZE_PROPERTY = "questdb.experimental.tls.buffersize";
-    private static final int[] BUFFER_SIZES = {1, 2, 5, 64, 2048, 16_383, 16_384, 16_385, 16_709, 262_143, 262_144, 262_145};
+    // around the header, the plaintext and the whole of one record, and around the default
+    private static final int[] BUFFER_SIZES = {1, 2, 5, 64, 2048, 16_383, 16_384, 16_385, 16_708, 16_709, 16_710, 65_535, 65_536, 262_144};
     private static final byte[] EMPTY = new byte[0];
     private static final long FIRST_FAKE_FD = 1_000_000;
     private static final int IO_LEN_CLASSES = 6;
     private static final int ITERATIONS = TlsFuzzSupport.iterations(16);
-    // From this size on the output buffer holds a whole TLS record before the handshake has grown it, which the
-    // engine needs to wrap an alert.
-    private static final int LARGE_BUFFER_SIZE = 262_143;
+    // the answer to a key update: a handshake message of 5 bytes, the record header, the content type, the 16 bytes
+    // of padding the JDK engine adds, the tag
+    private static final int KEY_UPDATE_SIZE = 5 + 5 + 1 + 16 + 16;
     private static final Log LOG = LogFactory.getLog(JavaTlsServerSocketFuzzTest.class);
     private static final int MAX_COVERAGE_ROUNDS = 1_500;
     private static final int MAX_ERROR_MESSAGE_LENGTH = 2_048;
     private static final int MAX_IDLE_STEPS = 50_000;
+    // What a call may use while it runs: a large read or a record on its way through the staging buffer, the unsent
+    // output with room for one more record, and the plaintext of a short write.
+    private static final int MAX_MEMORY_IN_CALL = 128 * 1024;
     private static final int MAX_PAYLOAD = Math.max(64 * 1024, Integer.getInteger("questdb.fuzz.tls.max.payload", 1024 * 1024));
     // What one send() may put on the transport on behalf of earlier KeyUpdate requests: one reply and the record.
     private static final int MAX_REPLY_BACKLOG_BYTES = 1_024;
     private static final int MAX_REPLY_BACKLOG_CALLS = 8;
     private static final long MAX_SESSION_STEPS = 20_000_000L;
+    // the answers to key updates queue up until more than this is unsent
+    private static final int MAX_UNSENT = 20 * 1024;
+    // What a connection may hold between two calls, whatever its peer does: the longest record there is, received in
+    // part or as plaintext; the unsent output; the plaintext of a short write.
+    private static final int MEMORY_BOUND = 16_709 + MAX_UNSENT + KEY_UPDATE_SIZE + MAX_RECORD_PLAINTEXT;
     private static final long PINNED_SEED_0 = 6_407_195_113_827_044_571L;
     private static final long PINNED_SEED_1 = 1_794_762_270_801L;
     private static final byte[] PLAINTEXT_CLOSE_NOTIFY = {0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00};
@@ -137,13 +146,14 @@ public class JavaTlsServerSocketFuzzTest {
             final Rnd rnd = TestUtils.generateRandom(LOG);
             try (Harness h = new Harness(new Coverage())) {
                 for (int i = 0, n = Math.max(4, ITERATIONS / 2); i < n; i++) {
+                    final int bufferSize = randomBufferSize(rnd);
                     final int updates = 1 + rnd.nextInt(4);
                     final boolean isShutdown = (i & 1) == 0;
                     runIteration(
                             h,
                             i,
-                            "close after KeyUpdate [updates=" + updates + ", shutdown=" + isShutdown + ']',
-                            () -> runCloseAfterKeyUpdate(h, rnd, updates, isShutdown)
+                            "close after KeyUpdate [bufferSize=" + bufferSize + ", updates=" + updates + ", shutdown=" + isShutdown + ']',
+                            () -> runCloseAfterKeyUpdate(h, rnd, bufferSize, updates, isShutdown)
                     );
                 }
             }
@@ -228,9 +238,15 @@ public class JavaTlsServerSocketFuzzTest {
     public void testKeyUpdateFloodDoesNotQueueReplies() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final Rnd rnd = TestUtils.generateRandom(LOG);
+            final int bufferSize = randomBufferSize(rnd);
             final int updates = 256 + rnd.nextInt(64 * ITERATIONS);
             try (Harness h = new Harness(new Coverage())) {
-                runIteration(h, 0, "KeyUpdate flood [updates=" + updates + ']', () -> runKeyUpdateFlood(h, rnd, updates));
+                runIteration(
+                        h,
+                        0,
+                        "KeyUpdate flood [bufferSize=" + bufferSize + ", updates=" + updates + ']',
+                        () -> runKeyUpdateFlood(h, rnd, bufferSize, updates)
+                );
             }
         });
     }
@@ -271,6 +287,23 @@ public class JavaTlsServerSocketFuzzTest {
                 }
             }
             LOG.info().$("TLS round trip fuzz [").$(coverage.toString()).I$();
+        });
+    }
+
+    /**
+     * A TLS 1.3 client sends data, asks for key updates all the while and reads none of the answers. The socket
+     * queues a fixed amount of them and then gives the connection up.
+     */
+    @Test
+    public void testUnreadKeyUpdateAnswersAreBounded() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            try (Harness h = new Harness(new Coverage())) {
+                for (int i = 0, n = Math.max(4, ITERATIONS / 4); i < n; i++) {
+                    final int bufferSize = randomBufferSize(rnd);
+                    runIteration(h, i, "unread key updates [bufferSize=" + bufferSize + ']', () -> runUnreadKeyUpdates(h, rnd, bufferSize));
+                }
+            }
         });
     }
 
@@ -349,6 +382,10 @@ public class JavaTlsServerSocketFuzzTest {
         // the client takes the answer off the wire before it speaks TLS
         assertEquals(1, link.toClient.available());
         assertEquals('S', link.toClient.readByte());
+    }
+
+    private static int randomBufferSize(Rnd rnd) {
+        return BUFFER_SIZES[rnd.nextInt(BUFFER_SIZES.length)];
     }
 
     private static byte[] randomBytes(Rnd rnd, int len) {
@@ -507,8 +544,9 @@ public class JavaTlsServerSocketFuzzTest {
                         fail("recv() returned a wrong byte at stream offset " + (serverReceived + mismatch));
                     }
                     serverReceived += n;
-                    // below the staging buffer's capacity the record goes through it, above it straight to the caller
-                    if (len < 16_384) {
+                    // A record longer than the caller's buffer goes through the staging buffer, any other straight to
+                    // the caller. The record behind a full buffer may be a short one, or it was the staged one.
+                    if (len < 16_384 && n == len && h.isReadRepublished) {
                         coverage.hit(Coverage.RECV_STAGED);
                     } else if (len >= 32_768) {
                         coverage.hit(Coverage.RECV_DIRECT);
@@ -550,6 +588,7 @@ public class JavaTlsServerSocketFuzzTest {
         assertFalse(socket.isMorePlaintextBuffered());
         assertEquals("recv() returned data that nothing announced", 0, h.recv(64));
         assertFalse(socket.isMorePlaintextBuffered());
+        assertEquals("a connection with nothing in flight holds no buffers", 0, h.tlsMemory());
         final String protocol = client.engine.getSession().getProtocol();
         final String suite = client.engine.getSession().getCipherSuite();
         assertTrue("negotiated a protocol the client did not offer: " + protocol, contains(s.protocols, protocol));
@@ -600,14 +639,14 @@ public class JavaTlsServerSocketFuzzTest {
         assertEquals(down.length, client.received);
     }
 
-    private static void runCloseAfterKeyUpdate(Harness h, Rnd rnd, int updates, boolean isShutdown) throws Exception {
+    private static void runCloseAfterKeyUpdate(Harness h, Rnd rnd, int bufferSize, int updates, boolean isShutdown) throws Exception {
         final JavaTlsServerSocket socket = h.socket;
         // a transport without faults: whatever the socket means to send arrives
         final Link link = h.open(new Rnd(rnd.nextLong(), rnd.nextLong()));
         final EngineClient client = new EngineClient(TlsFuzzSupport.newTrustAllContext(), link, new String[]{TLS_13}, null, 1);
         client.pump();
         client.flush();
-        h.startTls(LARGE_BUFFER_SIZE + 1);
+        h.startTls(bufferSize);
         driveHandshake(h, client);
         client.pump();
         client.assertHealthy();
@@ -672,14 +711,14 @@ public class JavaTlsServerSocketFuzzTest {
         }
     }
 
-    private static void runKeyUpdateFlood(Harness h, Rnd rnd, int updates) throws Exception {
+    private static void runKeyUpdateFlood(Harness h, Rnd rnd, int bufferSize, int updates) throws Exception {
         final JavaTlsServerSocket socket = h.socket;
         final Link link = h.open(new Rnd(rnd.nextLong(), rnd.nextLong()));
         final EngineClient client = new EngineClient(TlsFuzzSupport.newTrustAllContext(), link, new String[]{TLS_13}, null, 1);
         client.expectPlaintext(PROBE);
         client.pump();
         client.flush();
-        h.startTls(LARGE_BUFFER_SIZE + 1);
+        h.startTls(bufferSize);
         driveHandshake(h, client);
         client.pump();
         client.assertHealthy();
@@ -760,6 +799,51 @@ public class JavaTlsServerSocketFuzzTest {
                 resumed.handshakeBytesToClient + certificateDer.length < full.handshakeBytesToClient
         );
         h.coverage.hit(TLS_12.equals(protocol) ? Coverage.RESUMED_TLS12 : Coverage.RESUMED_TLS13);
+    }
+
+    private static void runUnreadKeyUpdates(Harness h, Rnd rnd, int bufferSize) throws Exception {
+        final Link link = h.open(new Rnd(rnd.nextLong(), rnd.nextLong()));
+        final EngineClient client = new EngineClient(TlsFuzzSupport.newTrustAllContext(), link, new String[]{TLS_13}, null, 1);
+        client.pump();
+        client.flush();
+        h.startTls(bufferSize);
+        driveHandshake(h, client);
+        client.pump();
+        client.assertHealthy();
+        for (int polls = 0; h.socket.wantsTlsWrite(); polls++) {
+            assertTrue(polls < 1_000);
+            assertEquals(0, h.tlsIO(Socket.WRITE_FLAG));
+        }
+        link.isSendBlocked = true;
+        link.recvChunk = Scenario.chunk(rnd);
+        // the last answer queued starts at or below the limit
+        final int maxAnswers = MAX_UNSENT / KEY_UPDATE_SIZE + 1;
+        var updates = 0;
+        var isRefused = false;
+        while (!isRefused) {
+            assertTrue("the socket queued the answers to " + updates + " key updates", updates <= maxAnswers);
+            // fewer in a row than the socket takes for a peer that only keeps a worker busy
+            final int batch = 1 + rnd.nextInt(16);
+            for (int i = 0; i < batch; i++) {
+                client.startNewHandshake();
+            }
+            updates += batch;
+            assertEquals(1, client.wrap(PROBE, 0, 1));
+            client.flush();
+            var received = 0;
+            while (h.isRecvDue() && !isRefused) {
+                final int n = h.recv(1 + rnd.nextInt(4096));
+                isRefused = n < 0;
+                received += Math.max(n, 0);
+            }
+            if (!isRefused) {
+                assertEquals(1, received);
+                assertEquals("the connection holds the answers alone", (long) updates * KEY_UPDATE_SIZE, h.tlsMemory());
+            }
+        }
+        assertTrue("the socket refused the answers to " + updates + " key updates", updates > maxAnswers);
+        assertEquals((long) maxAnswers * KEY_UPDATE_SIZE, h.tlsMemory());
+        h.closeAndVerify();
     }
 
     private static byte[] swapRecords(byte[] wire, int first, int second, int end) {
@@ -1396,7 +1480,6 @@ public class JavaTlsServerSocketFuzzTest {
         private final InMemoryNetworkFacade nf = new InMemoryNetworkFacade();
         private int bufferSize;
         private Link link;
-        private long memAtHandshakeEnd;
         private long nextFd = FIRST_FAKE_FD;
         private long tlsMemBefore;
 
@@ -1480,7 +1563,6 @@ public class JavaTlsServerSocketFuzzTest {
             assertFalse(socket.isTlsSessionStarted());
             assertFalse(socket.isHandshakeInProgress());
             isReadRepublished = false;
-            memAtHandshakeEnd = -1;
             bufferSize = 0;
             return link;
         }
@@ -1495,6 +1577,10 @@ public class JavaTlsServerSocketFuzzTest {
             assertEquals("recv() wrote past the caller's buffer", CANARY, Unsafe.getLong(buf + len));
             assertTrue("recv() returned more than the buffer holds [n=" + n + ", len=" + len + ']', n <= len);
             isReadRepublished = socket.isMorePlaintextBuffered();
+            assertFalse(
+                    "recv() returned " + n + " bytes and reported more, which would make a worker spin",
+                    isReadRepublished && n < len
+            );
             afterOperation();
             if (n > 0) {
                 Unsafe.copyMemory(null, buf, tmp, Unsafe.BYTE_OFFSET, n);
@@ -1530,6 +1616,9 @@ public class JavaTlsServerSocketFuzzTest {
             try {
                 nf.beginOperation(spinLimit(0));
                 socket.startTlsSession(null);
+            } catch (TlsSessionInitFailedException e) {
+                afterOperation();
+                throw e;
             } finally {
                 if (previous == null) {
                     System.clearProperty(BUFFER_SIZE_PROPERTY);
@@ -1550,24 +1639,35 @@ public class JavaTlsServerSocketFuzzTest {
             return n;
         }
 
+        /**
+         * @return the bytes of TLS buffers the connection holds
+         */
+        long tlsMemory() {
+            return Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TLS_RSS) - tlsMemBefore;
+        }
+
+        /**
+         * Checks after every call that the connection keeps within its memory, whatever has gone over it.
+         */
         private void afterOperation() {
+            final long held = tlsMemory();
+            assertTrue("the connection holds " + held + " bytes of TLS buffers", held <= MEMORY_BOUND);
+            final long peak = nf.maxTlsMemory - tlsMemBefore;
+            assertTrue("a call used " + peak + " bytes of TLS buffers", peak <= MAX_MEMORY_IN_CALL);
             if (!socket.isTlsSessionStarted()) {
                 return;
             }
-            final long used = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TLS_RSS) - tlsMemBefore;
+            // a call that needs no more starts with an input and an output buffer of the configured size
+            final boolean isGrown = peak > 2L * bufferSize;
             if (socket.isHandshakeInProgress()) {
-                // a session starts with an input and an output buffer of the configured size
-                if (used > 2L * bufferSize) {
+                if (isGrown) {
                     coverage.hit(Coverage.GROWTH_IN_HANDSHAKE);
                 }
                 if (socket.wantsTlsWrite()) {
                     coverage.hit(Coverage.HANDSHAKE_OUTPUT_PENDING);
                 }
-            } else if (memAtHandshakeEnd < 0) {
-                memAtHandshakeEnd = used;
-            } else if (used > memAtHandshakeEnd) {
+            } else if (isGrown) {
                 coverage.hit(Coverage.GROWTH_AFTER_HANDSHAKE);
-                memAtHandshakeEnd = used;
             }
         }
 
@@ -1667,7 +1767,7 @@ public class JavaTlsServerSocketFuzzTest {
                 case KIND_KEY_UPDATE_BURST -> ClientConfig.of(TLS_13);
                 default -> ClientConfig.defaults(rnd);
             };
-            this.bufferSize = BUFFER_SIZES[rnd.nextInt(BUFFER_SIZES.length)];
+            this.bufferSize = randomBufferSize(rnd);
             this.isPgStyle = rnd.nextInt(4) == 0;
             this.preQueued = rnd.nextInt(3);
             this.recvLenClass = rnd.nextInt(IO_LEN_CLASSES);
@@ -1827,24 +1927,17 @@ public class JavaTlsServerSocketFuzzTest {
             final long mark = link.toClient.totalWritten;
             h.closeAndVerify();
             final long emitted = link.toClient.totalWritten - mark;
-            if (bufferSize >= LARGE_BUFFER_SIZE) {
-                assertEquals("close() must send the alert of a failed handshake", TlsFuzzSupport.ALERT_RECORD_LENGTH, emitted);
-            } else {
-                // a small output buffer that the handshake never grew has no room for the alert
-                assertTrue("close() wrote " + emitted + " bytes after a failed handshake", emitted == 0 || emitted == TlsFuzzSupport.ALERT_RECORD_LENGTH);
-            }
-            if (emitted > 0) {
-                final byte[] alert = link.toClient.copyTail(TlsFuzzSupport.ALERT_RECORD_LENGTH);
-                assertEquals(TlsFuzzSupport.RECORD_TYPE_ALERT, alert[0]);
-                assertEquals(0x03, alert[1]);
-                assertEquals(0, alert[3]);
-                assertEquals(2, alert[4]);
-                assertEquals(TlsFuzzSupport.ALERT_LEVEL_FATAL, alert[5]);
-                assertEquals(TlsFuzzSupport.ALERT_DESCRIPTION_HANDSHAKE_FAILURE, alert[6]);
-                client.pump();
-                assertNotNull("the client must learn of the refusal from the alert", client.failure);
-                coverage.hit(Coverage.ALERT_DELIVERED);
-            }
+            assertEquals("close() must send the alert of a failed handshake", TlsFuzzSupport.ALERT_RECORD_LENGTH, emitted);
+            final byte[] alert = link.toClient.copyTail(TlsFuzzSupport.ALERT_RECORD_LENGTH);
+            assertEquals(TlsFuzzSupport.RECORD_TYPE_ALERT, alert[0]);
+            assertEquals(0x03, alert[1]);
+            assertEquals(0, alert[3]);
+            assertEquals(2, alert[4]);
+            assertEquals(TlsFuzzSupport.ALERT_LEVEL_FATAL, alert[5]);
+            assertEquals(TlsFuzzSupport.ALERT_DESCRIPTION_HANDSHAKE_FAILURE, alert[6]);
+            client.pump();
+            assertNotNull("the client must learn of the refusal from the alert", client.failure);
+            coverage.hit(Coverage.ALERT_DELIVERED);
         }
 
         /**
@@ -2372,6 +2465,8 @@ public class JavaTlsServerSocketFuzzTest {
         private long callLimit = Long.MAX_VALUE;
         private long callsInOperation;
         private Link link;
+        // the most TLS buffer memory seen by a transport call of the current operation
+        private long maxTlsMemory;
         private long openFd = -1;
         private Rnd rnd;
 
@@ -2390,6 +2485,7 @@ public class JavaTlsServerSocketFuzzTest {
         public int recvRaw(long fd, long buffer, int bufferLen) {
             final Link link = linkOf(fd);
             countCall();
+            maxTlsMemory = Math.max(maxTlsMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TLS_RSS));
             link.recvCalls++;
             if (bufferLen <= 0) {
                 // recv(2) into an empty buffer returns 0, which Net.recv() reports as a disconnect
@@ -2416,6 +2512,7 @@ public class JavaTlsServerSocketFuzzTest {
         public int sendRaw(long fd, long buffer, int bufferLen) {
             final Link link = linkOf(fd);
             countCall();
+            maxTlsMemory = Math.max(maxTlsMemory, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TLS_RSS));
             link.sendCalls++;
             if (link.isWriteShutdown || link.isSendRejected || link.toClient.totalWritten >= link.sendLimit) {
                 return link.sendErrorCode;
@@ -2456,6 +2553,7 @@ public class JavaTlsServerSocketFuzzTest {
         void beginOperation(long callLimit) {
             this.callLimit = callLimit;
             this.callsInOperation = 0;
+            this.maxTlsMemory = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TLS_RSS);
         }
 
         void forget() {
@@ -2607,9 +2705,7 @@ public class JavaTlsServerSocketFuzzTest {
             this.h = h;
             this.rnd = rnd;
             this.protocol = rnd.nextBoolean() ? TLS_13 : TLS_12;
-            // Large buffers only: with a small one shutdown() can find no room for close_notify next to bytes
-            // that are still queued, and the model below counts on close_notify being queued.
-            this.bufferSize = LARGE_BUFFER_SIZE + rnd.nextInt(3);
+            this.bufferSize = randomBufferSize(rnd);
             this.opCount = 200 + rnd.nextInt(1_801);
             this.terminalFrom = rnd.nextInt(opCount + opCount / 4);
             this.isHandshakeFirst = rnd.nextBoolean();
@@ -3142,7 +3238,7 @@ public class JavaTlsServerSocketFuzzTest {
             final Scenario s = new Scenario();
             s.protocols = config.protocols;
             s.suites = config.suites;
-            s.bufferSize = BUFFER_SIZES[rnd.nextInt(BUFFER_SIZES.length)];
+            s.bufferSize = randomBufferSize(rnd);
             s.clientRecordClass = rnd.nextInt(3);
             s.recvLenClass = rnd.nextInt(IO_LEN_CLASSES);
             s.sendLenClass = rnd.nextInt(IO_LEN_CLASSES);
@@ -3167,7 +3263,7 @@ public class JavaTlsServerSocketFuzzTest {
                 case 1 -> 1;
                 case 2 -> 2;
                 case 3 -> 16_383 + rnd.nextInt(3);
-                // around the largest record and the staging buffer's capacity
+                // around the length of the largest record on the wire
                 case 4 -> 16_600 + rnd.nextInt(121);
                 case 5 -> 32_768;
                 case 6 -> 65_535 + rnd.nextInt(3);

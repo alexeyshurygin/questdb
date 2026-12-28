@@ -29,10 +29,18 @@ TLS support follows the **overlay pattern**:
    completes. A client that stalls mid-handshake therefore waits in the
    dispatcher like any idle connection (and is closed by the usual idle
    timeouts) instead of holding a worker thread. Handshake bytes the socket
-   cannot take at once are flushed through `wantsTlsWrite()`/`tlsIO()`. When the
-   caller's receive buffer is smaller than one decrypted TLS record (about
-   16 KiB), the socket stages the record and hands it out over several `recv()`
-   calls.
+   cannot take at once are flushed through `wantsTlsWrite()`/`tlsIO()`.
+
+   Buffers are native memory (`NATIVE_TLS_RSS`) and live for the length of a
+   call. `recv()` reads up to 64 KiB of ciphertext at once, as much as the caller
+   has room for in plaintext and one record in any case, and decrypts every whole
+   record before it goes back to the socket. When the caller's receive buffer is
+   smaller than a record, the socket stages the decrypted record and hands it out
+   over several `recv()` calls. Between calls a connection keeps only the bytes
+   that are pending: an idle one holds nothing, any other at most 53 KiB. That is
+   one record (16,709 bytes) of input, 20 KiB of unsent output and one record of
+   plaintext that `send()` has encrypted and not reported yet. The socket closes a
+   connection rather than queue more than that.
 
 5. **`PemReader`** -- loads PEM-encoded X.509 certificates and PKCS8 private
    keys to create an `SSLContext`.
