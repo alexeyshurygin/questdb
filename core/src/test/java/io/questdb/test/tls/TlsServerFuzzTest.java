@@ -72,6 +72,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketOption;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -375,6 +376,7 @@ public class TlsServerFuzzTest extends AbstractBootstrapTest {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(LOOPBACK, port), IO_TIMEOUT_MILLIS);
             socket.setSoTimeout(IO_TIMEOUT_MILLIS);
+            probeEverySecond(socket);
             final InputStream in = socket.getInputStream();
             final OutputStream out = socket.getOutputStream();
             try {
@@ -622,6 +624,31 @@ public class TlsServerFuzzTest extends AbstractBootstrapTest {
             }
         }
         return fitting.size() == 0 || rnd.nextInt(3) == 0 ? null : fitting.getQuick(rnd.nextInt(fitting.size()));
+    }
+
+    /**
+     * Turns TCP keepalive on with the shortest timing the platform offers, so that the client's kernel asks the
+     * server's every second whether the connection still exists.
+     * <p>
+     * The test waits for the server to end each hostile connection. A server that closes a socket with unread
+     * bytes ends it with a reset, and macOS may not deliver a second reset on one pair of addresses and ports
+     * within about 200 ms of the first. Pairs repeat that fast when the machine runs out of ephemeral ports, and
+     * the client would then wait out its read timeout for a connection the server closed long ago.
+     * <p>
+     * A probe settles it either way. A server that closed the connection answers the probe with a reset, which
+     * ends the client's read. A server that still holds the connection acknowledges the probe, the read runs
+     * into its timeout and the test fails, as it must.
+     */
+    private static void probeEverySecond(Socket socket) throws IOException {
+        socket.setKeepAlive(true);
+        // by name: the test module does not read jdk.net, where ExtendedSocketOptions declares these options.
+        // Where the platform has none of them the default timing stays, and with it the plain read timeout.
+        for (SocketOption<?> option : socket.supportedOptions()) {
+            if ("TCP_KEEPIDLE".equals(option.name()) || "TCP_KEEPINTERVAL".equals(option.name())) {
+                @SuppressWarnings("unchecked") final SocketOption<Integer> seconds = (SocketOption<Integer>) option;
+                socket.setOption(seconds, 1);
+            }
+        }
     }
 
     private static int probeFreePort() {
