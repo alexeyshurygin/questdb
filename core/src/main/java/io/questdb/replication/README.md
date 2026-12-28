@@ -74,11 +74,11 @@ The S3 bucket:
 ## What replicates
 
 - WAL tables: inserts, UPDATE, TRUNCATE, RENAME TABLE, DROP TABLE, and the
-  ALTERs the tests cover: add, drop and rename a column, change a column's type,
-  dedup settings, TTL, drop a partition, convert a partition to Parquet and
-  back. The data arrives through whichever protocol wrote it; the JUnit tests
-  write through SQL and WAL writers, the Docker suite through SQL and ILP over
-  HTTPS.
+  ALTERs the tests cover: add, drop and rename a column, change a column's type
+  (but not to `SYMBOL`, see "Known issues"), dedup settings, TTL, drop a
+  partition, convert a partition to Parquet and back. The data arrives through
+  whichever protocol wrote it; the JUnit tests write through SQL and WAL writers,
+  the Docker suite through SQL and ILP over HTTPS.
 - `ATTACH PARTITION` and `DETACH PARTITION` replicate as commands only: no
   partition files travel. `ALTER TABLE ... REBASE WAL` is refused on a
   replicated node.
@@ -405,6 +405,22 @@ says so.
   Google Cloud Storage, and the `ca_cert_file` store option.
 - **Stores are not interchangeable** with QuestDB Enterprise's: the object
   layout is this fork's own.
+
+## Known issues
+
+- **Changing a column to `SYMBOL` can make a replica return wrong values, without
+  any error.** Do not run `ALTER TABLE ... ALTER COLUMN ... TYPE SYMBOL` on a
+  replicated table.
+  - When: the table received out-of-order rows before the change, and rows
+    written after it reuse symbol values the column already had. Those later rows
+    can show another value of the column on the replica.
+  - Why: each node numbers the column's values itself during the change, in the
+    order the rows lie on its disk. After out-of-order writes that order can
+    differ between nodes, while the WAL carries the primary's numbers.
+  - The primary's data is correct. A replica that is promoted keeps its wrong
+    values.
+  - If you already made the change, replace the replica with a checkpoint copy
+    taken after it, which has the primary's numbering (not tested).
 
 ## Not in this version
 
