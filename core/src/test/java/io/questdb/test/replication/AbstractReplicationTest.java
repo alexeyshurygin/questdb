@@ -131,6 +131,17 @@ public abstract class AbstractReplicationTest extends AbstractBootstrapTest {
     }
 
     /**
+     * Lets the node end the histories that the store holds of the tables with these directory names, on
+     * its next start as primary.
+     */
+    protected static void confirmEndOfHistory(String serverRoot, String... dirNames) throws Exception {
+        java.nio.file.Files.writeString(
+                java.nio.file.Paths.get(serverRoot, io.questdb.replication.ReplicationService.END_TABLE_HISTORY_FILE),
+                String.join("\n", dirNames)
+        );
+    }
+
+    /**
      * The index the object store holds now.
      */
     protected io.questdb.replication.codec.ReplicationIndex readIndex() {

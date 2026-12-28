@@ -59,6 +59,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -88,6 +89,13 @@ import java.util.concurrent.locks.ReentrantLock;
 public class ReplicationService implements QuietCloseable, ReplicationWalListener.Sink, ReplicationWalDirectoryPolicy.Pins,
         io.questdb.cairo.CheckpointListener {
     private static final long CATCHUP_BATCH = 10_000;
+    /**
+     * A file of this name in the install root lists, one per line, the directory names of tables whose
+     * history in the object store is to end as this node becomes the primary, because the node holds
+     * another table under that name: one converted to or from WAL while replication was off. The node
+     * removes the file once it is the primary.
+     */
+    public static final String END_TABLE_HISTORY_FILE = "_end_table_history";
     private static final String INSTANCE_FILE = "instance";
     private static final Log LOG = LogFactory.getLog(ReplicationService.class);
     /**
@@ -126,7 +134,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     private final ReplicaSegmentPins pins;
     private final ReplicationWalDirectoryPolicy policy;
     private final HashMap<String, TableReplayer> replayers = new HashMap<>();
-    // dropped tables the store still lists, carried over into every index until the cleaner removes them
+    // by table key: histories that ended and the store still lists, carried over into every index until the
+    // cleaner removes them
     private final ConcurrentHashMap<String, IndexTable> retainedEntries = new ConcurrentHashMap<>();
     // every request but the index's goes through it: see leaseKeeperMain()
     private final ActivityObjectStore store;
@@ -771,25 +780,25 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 return CatchUpResult.INCOMPLETE;
             }
             final IndexTable t = tables.getQuick(i);
-            final TableToken token = engine.getTableTokenByDirName(t.getDirName());
-            if (token != null && !isSameHistory(t, token)) {
+            final TableToken local = localTable(t);
+            if (local != null && !isSameHistory(t, local)) {
                 // Nothing of the entry applies to the local table. checkStore() let it pass: the entry ended
-                // earlier, or this node, the store's owner, converted the table while replication was off and
-                // prepareUploaders() ends the entry.
+                // earlier, or the operator confirmed that prepareUploaders() ends it.
                 continue;
             }
+            final TableToken token = engine.getTableTokenByDirName(t.getDirName());
             final TableReplayer r = replayers.computeIfAbsent(t.getKey(), TableReplayer::new);
-            if (token == null && !t.isDropped() && droppedToken(t.getDirName()) != null) {
+            if (token == null && local != null) {
                 // This node dropped the table and stopped before the drop reached the store. The table is
                 // not to be created again from the store: its drop goes up as the local tail, provided the
                 // store holds none of what came after it here.
-                final long local = logLastTxn(t.getDirName());
+                final long dropTxn = logLastTxn(t.getDirName());
                 try {
-                    if (local <= t.getLastTxn()) {
+                    if (dropTxn <= t.getLastTxn()) {
                         throw ReplicationException.divergence("the object store holds transactions past the drop of this table [storeLastTxn="
-                                + t.getLastTxn() + ", dropTxn=" + local + ']');
+                                + t.getLastTxn() + ", dropTxn=" + dropTxn + ']');
                     }
-                    r.checkCommonPrefix(engine, t, worker(), local);
+                    r.checkCommonPrefix(engine, t, worker(), dropTxn);
                 } catch (ReplicationException e) {
                     LOG.critical().$("dropped table diverged from the object store [dirName=").$safe(t.getDirName()).$(", error=").$safe(e.getMessage()).I$();
                     isPossible = false;
@@ -797,11 +806,11 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 continue;
             }
             if (token != null) {
-                final long local = engine.getTableSequencerAPI().lastTxn(token);
-                if (local > t.getLastTxn()) {
+                final long localTxn = engine.getTableSequencerAPI().lastTxn(token);
+                if (localTxn > t.getLastTxn()) {
                     // the local tail goes up next, provided local history agrees with the store's
                     try {
-                        r.checkCommonPrefix(engine, t, worker(), local);
+                        r.checkCommonPrefix(engine, t, worker(), localTxn);
                     } catch (ReplicationException e) {
                         LOG.critical().$("table diverged from the object store [table=").$(token).$(", error=").$safe(e.getMessage()).I$();
                         isPossible = false;
@@ -1431,22 +1440,26 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         return null;
     }
 
+    /**
+     * The table this node holds, or dropped and did not purge yet, under the directory name of the entry;
+     * null when there is none. A dropped one matters only while the entry is alive.
+     */
+    private @Nullable TableToken localTable(IndexTable t) {
+        final TableToken token = engine.getTableTokenByDirName(t.getDirName());
+        return token != null || t.isDropped() ? token : droppedToken(t.getDirName());
+    }
+
     // sets up an uploader for each replicated table, and ends the entries that checkTableHistories() let pass
     private void prepareUploaders(@Nullable ReplicationIndex idx) {
-        final HashMap<String, IndexTable> stored = new HashMap<>();
-        // a directory can be listed twice: a history that ended, see isSameHistory(), and its successor
-        final HashMap<String, IndexTable> ended = new HashMap<>();
+        // by directory name, which only one live history can have
+        final HashMap<String, IndexTable> live = new HashMap<>();
+        retainedEntries.clear();
         if (idx != null) {
             for (int i = 0, n = idx.getTables().size(); i < n; i++) {
                 final IndexTable t = idx.getTables().getQuick(i);
-                final IndexTable other = stored.get(t.getDirName());
-                if (other == null) {
-                    stored.put(t.getDirName(), t);
-                } else if (other.isDropped() && !t.isDropped()) {
-                    stored.put(t.getDirName(), t);
-                    ended.put(t.getDirName(), other);
-                } else {
-                    ended.put(t.getDirName(), t);
+                // histories that ended stay listed until the cleaner removes them, however many one directory had
+                if (t.isDropped() || live.putIfAbsent(t.getDirName(), t) != null) {
+                    retainedEntries.put(t.getKey(), t);
                 }
             }
         }
@@ -1461,55 +1474,44 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             if (!policy.isReplicated(token)) {
                 continue;
             }
-            IndexTable t = stored.get(token.getDirName());
+            final IndexTable t = live.get(token.getDirName());
             final long local = engine.getTableSequencerAPI().lastTxn(token);
-            if (t != null && !isSameHistory(t, token)) {
-                // The table was converted to non-WAL and back while replication was off, and its
-                // transaction numbers started over. The old history ends below; the table goes on as one
-                // that existed before replication.
-                LOG.advisory().$("table's WAL history started over while replication was off; replicas need a new checkpoint copy of it [table=")
-                        .$(token).$(", storeLastTxn=").$(t.getLastTxn()).I$();
-                t = null;
-            } else {
-                stored.remove(token.getDirName());
-            }
             final TableUploader u;
-            if (t != null && !t.isDropped()) {
+            if (t != null && isSameHistory(t, token)) {
+                live.remove(token.getDirName());
                 u = new TableUploader(token, t, true);
             } else {
+                // new to the store, or its history starts over and the one the store holds ends below
                 u = newUploader(token, local);
+                // an ended history goes on when the operator promotes a copy that still has the table
+                retainedEntries.remove(u.getEntry().getKey());
             }
             u.setStartupLastTxn(local, path, engine.getConfiguration().getDbRoot(), engine.getConfiguration().getFilesFacade());
             registerUploader(token.getDirName(), u);
             dirtyTables.put(token.getDirName(), Boolean.TRUE);
         }
-        // tables dropped or gone meanwhile stay listed until the cleaner removes them
-        retainedEntries.clear();
-        for (IndexTable t : stored.values()) {
-            final TableToken dropped = t.isDropped() ? null : droppedToken(t.getDirName());
-            if (dropped != null) {
+        for (IndexTable t : live.values()) {
+            final TableToken token = localTable(t);
+            if (token != null && !isSameHistory(t, token)) {
+                // The operator confirmed it, see checkTableHistories(). The entry ends as a dropped table's
+                // does, without a drop record: replicas keep the copy they hold and get nothing more for it,
+                // and the cleaner frees the store.
+                t.setDropped(engine.getConfiguration().getMicrosecondClock().getTicks());
+                LOG.advisory().$("the replicated history of a table ends, as ").$(END_TABLE_HISTORY_FILE)
+                        .$(" says; replicas keep their copy as it is and need a new checkpoint copy of the table [table=")
+                        .$safe(t.getTableName()).$(", dirName=").$safe(t.getDirName()).$(", storeLastTxn=").$(t.getLastTxn()).I$();
+            } else if (token != null && engine.getTableTokenByDirName(t.getDirName()) == null) {
                 // dropped here before the drop reached the store: the rest of its log goes up, the drop
                 // record last, so that replicas drop the table too
-                final TableUploader u = new TableUploader(dropped, t, true);
+                final TableUploader u = new TableUploader(token, t, true);
                 u.setStartupLastTxn(logLastTxn(t.getDirName()), path, engine.getConfiguration().getDbRoot(), engine.getConfiguration().getFilesFacade());
                 registerUploader(t.getDirName(), u);
                 dirtyTables.put(t.getDirName(), Boolean.TRUE);
-                LOG.advisory().$("table was dropped before its drop was uploaded, uploading it now [table=").$(dropped).I$();
+                LOG.advisory().$("table was dropped before its drop was uploaded, uploading it now [table=").$(token).I$();
                 continue;
             }
-            if (!t.isDropped() && engine.getTableTokenByDirName(t.getDirName()) != null) {
-                // The table is still here, but not with the history the entry describes, see
-                // isSameHistory(). The entry ends as a dropped table's does, without a drop record:
-                // replicas keep the copy they hold and get nothing more for it, and the cleaner frees
-                // the store.
-                t.setDropped(engine.getConfiguration().getMicrosecondClock().getTicks());
-                LOG.advisory().$("table changed its type while replication was off, its replicated history ends; replicas keep their copy as it is [table=")
-                        .$safe(t.getTableName()).$(", dirName=").$safe(t.getDirName()).$(", storeLastTxn=").$(t.getLastTxn()).I$();
-            }
-            retainedEntries.put(t.getDirName(), t);
-        }
-        for (IndexTable t : ended.values()) {
-            retainedEntries.putIfAbsent(t.getDirName(), t);
+            // what is still alive here is a table this node does not replicate any more: the store keeps it
+            retainedEntries.put(t.getKey(), t);
         }
         isUploadersPrepared = true;
     }
@@ -1771,6 +1773,10 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 }
                 epoch = (idx != null ? idx.getEpoch() : 0) + 1;
                 sequence = idx != null ? idx.getSequence() : 0;
+                if (idx != null) {
+                    // the catch-up can take long: a confirmation withdrawn meanwhile no longer counts
+                    checkTableHistories(idx);
+                }
                 isUploadersPrepared = false;
                 uploaders.clear();
                 prepareUploaders(idx);
@@ -1786,6 +1792,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 }
                 if (!commitIndex(false)) {
                     continue;
+                }
+                if (!removeEndedHistoriesFile()) {
+                    return;
                 }
             } catch (ObjectStoreException e) {
                 // the store is unreachable or refuses the node: nothing is decided, so the node stays
@@ -1952,17 +1961,15 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     /**
      * Refuses the takeover when this node's copy of a table is not the one whose history the store holds:
      * a non-WAL table the store holds as a WAL table, or a WAL table of another creation, see
-     * {@link TableReplayer#isSameHistory}. Such a copy is older than the store's table, or it is another
-     * table that got the same directory name on another node. Taking over with it would end the store's
-     * history of the table, and the WAL cleaner would delete it.
-     * <p>
-     * The exception is the store's own primary that lacks nothing the store holds: it converted the table
-     * itself, while replication was off, and its copy is the newer one.
+     * {@link TableReplayer#isSameHistory}. Taking over with it ends the store's history of the table, and
+     * the WAL cleaner deletes it. Nothing on this node tells whether its copy is the newer one, converted
+     * here while replication was off, or an older one from a disk that was rolled back, so the node never
+     * decides that: the operator confirms it for each table in {@value #END_TABLE_HISTORY_FILE}. The file
+     * counts while it is there, and a table it lists that is no such table is ignored.
      */
     private void checkTableHistories(ReplicationIndex idx) {
-        if (instanceId.equals(idx.getOwnerInstanceId()) && firstTableBehind(idx) == null) {
-            return;
-        }
+        final HashSet<String> confirmed = readEndedHistories();
+        final StringBuilder unconfirmed = new StringBuilder();
         final ObjList<IndexTable> tables = idx.getTables();
         for (int i = 0, n = tables.size(); i < n; i++) {
             final IndexTable t = tables.getQuick(i);
@@ -1970,12 +1977,64 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 // a history that ended: the local table may be its successor
                 continue;
             }
-            final TableToken token = engine.getTableTokenByDirName(t.getDirName());
-            if (token != null && !isSameHistory(t, token)) {
-                throw ReplicationException.divergence("this node's copy of a table is not the one the object store holds [table="
-                        + t.getTableName() + ", dirName=" + t.getDirName() + ", isWal=" + token.isWal()
-                        + ", storeLastTxn=" + t.getLastTxn() + "]; bootstrap this node from a checkpoint copy");
+            final TableToken token = localTable(t);
+            if (token != null && !isSameHistory(t, token) && !confirmed.remove(t.getDirName())) {
+                unconfirmed.append(unconfirmed.isEmpty() ? "" : ", ").append("[table=").append(t.getTableName())
+                        .append(", dirName=").append(t.getDirName()).append(", isWal=").append(token.isWal())
+                        .append(", storeLastTxn=").append(t.getLastTxn()).append(']');
             }
+        }
+        for (String dirName : confirmed) {
+            LOG.advisory().$("ignoring a table listed in ").$(END_TABLE_HISTORY_FILE)
+                    .$(": this node holds no other table under the name than the object store does [dirName=").$safe(dirName).I$();
+        }
+        if (!unconfirmed.isEmpty()) {
+            throw ReplicationException.divergence("this node's copy of a table is not the one the object store holds " + unconfirmed
+                    + "; bootstrap this node from a checkpoint copy, or, if this node's copy is to replace the store's, write the dirName of each such"
+                    + " table on a line of its own to a file " + END_TABLE_HISTORY_FILE + " in " + engine.getConfiguration().getInstallRoot()
+                    + " and restart it");
+        }
+    }
+
+    private java.nio.file.Path endedHistoriesFile() {
+        return Paths.get(engine.getConfiguration().getInstallRoot().toString(), END_TABLE_HISTORY_FILE);
+    }
+
+    // the directory names of the tables whose stored history the operator lets this node end
+    private HashSet<String> readEndedHistories() {
+        final java.nio.file.Path file = endedHistoriesFile();
+        final HashSet<String> dirNames = new HashSet<>();
+        try {
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                if (!line.isBlank()) {
+                    dirNames.add(line.strip());
+                }
+            }
+        } catch (java.nio.file.NoSuchFileException e) {
+            // nothing is confirmed
+        } catch (java.io.IOException e) {
+            throw ReplicationException.divergence("could not read " + file + ", which names the tables whose history is to end [error=" + e + ']');
+        }
+        return dirNames;
+    }
+
+    /**
+     * Uses up the confirmation once the index that ends the histories is committed.
+     *
+     * @return false when the node fenced itself because it cannot remove the file, which would otherwise
+     * confirm later conversions of the same tables too
+     */
+    private boolean removeEndedHistoriesFile() {
+        final java.nio.file.Path file = endedHistoriesFile();
+        try {
+            if (Files.deleteIfExists(file)) {
+                LOG.advisory().$("replication removed ").$(END_TABLE_HISTORY_FILE).$(", this node is the primary").$();
+            }
+            return true;
+        } catch (java.io.IOException e) {
+            LOG.critical().$("could not remove ").$(END_TABLE_HISTORY_FILE).$(" [error=").$safe(String.valueOf(e.getMessage())).I$();
+            fence("could not remove " + file + ", which ends table histories once; remove it and restart this node");
+            return false;
         }
     }
 
@@ -2050,13 +2109,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 if (!t.isDropped() && droppedToken(t.getDirName()) == null) {
                     return t.getTableName();
                 }
-            } else if (isSameHistory(t, token)) {
-                if (t.isDropped() || engine.getTableSequencerAPI().lastTxn(token) < t.getLastTxn()) {
-                    return t.getTableName();
-                }
-            } else if (!t.isDropped() && token.isWal() && readCreateTimestamp(token) < t.getCreateTimestamp()) {
-                // The local table was created before the store's: a disk rolled back past a conversion. One
-                // created after it, or a non-WAL table, left the store's history behind here.
+            } else if (isSameHistory(t, token) && (t.isDropped() || engine.getTableSequencerAPI().lastTxn(token) < t.getLastTxn())) {
+                // another table under the same name is neither ahead nor behind: checkTableHistories() deals with it
                 return t.getTableName();
             }
         }

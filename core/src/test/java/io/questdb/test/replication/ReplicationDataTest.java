@@ -381,6 +381,7 @@ public class ReplicationDataTest extends AbstractReplicationTest {
                 awaitApplied(plain, "t");
             }
             writeConfiguration(p, "primary");
+            confirmEndOfHistory(p, liveEntry(readIndex(), "t").getDirName());
             try (TestServerMain primary = start(p); TestServerMain replica = start(r)) {
                 awaitRole(primary, EngineRole.PRIMARY);
                 awaitRole(replica, EngineRole.REPLICA);
@@ -499,9 +500,15 @@ public class ReplicationDataTest extends AbstractReplicationTest {
                 plain.assertSql("SELECT walEnabled FROM tables() WHERE table_name = 't'", "walEnabled\nfalse\n");
                 Assert.assertFalse(Files.exists(Paths.get(p, "db", dirName, WalUtils.SEQ_DIR)));
             }
-            // The node comes back as the primary: the table is its own now, and the history the store
-            // holds for it ends.
+            // The node comes back as the primary. The table is its own now, but the history the store holds
+            // for it ends only when the operator says so.
             writeConfiguration(p, "primary");
+            try (TestServerMain primary = start(p)) {
+                awaitRole(primary, EngineRole.FENCED);
+                TestUtils.assertContains(((ReplicatedCairoEngine) primary.getEngine()).getFenceReason(), "write the dirName of each such table");
+                Assert.assertFalse(entry(readIndex(), oldKey).isDropped());
+            }
+            confirmEndOfHistory(p, dirName);
             try (TestServerMain primary = start(p)) {
                 awaitRole(primary, EngineRole.PRIMARY);
                 TestUtils.assertEventually(() -> {

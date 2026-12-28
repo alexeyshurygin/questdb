@@ -88,14 +88,35 @@ The S3 bucket:
   - `ALTER TABLE ... SET TYPE BYPASS WAL` is refused for a replicated table. To
     make it non-WAL, drop it and create it again. A request left by a run with
     replication off is cancelled at the next start with replication on.
-  - A table converted to non-WAL while replication was off leaves replication:
-    the store's history of it ends at the primary's next start, replicas keep
-    the rows they have and get nothing more for it, and the cleaner deletes the
-    history after `replication.primary.cleaner.dropped.table.cooloff`. If the
-    table was also converted back to WAL, it starts a new history and replicas
-    need a new checkpoint copy. Only the store's own primary that lacks nothing
-    the store holds may end a history this way; any other node is refused
-    (guardrail 7).
+  - A table converted to non-WAL while replication was off, or to non-WAL and
+    back, is no longer the table whose history the store holds. The primary does
+    not end that history on its own: nothing on its disk tells a table converted
+    since from an old copy on a disk that was rolled back. At its next start it
+    fences itself, names each such table and changes nothing in the store
+    (guardrail 7). There are two ways out. If the store's table is the one to
+    keep, bootstrap the node from a checkpoint copy. If this node's table is,
+    write the `dirName` of each table the message names, one per line, to a file
+    `_end_table_history` in the node's install root and restart it.
+  - The store's history of a confirmed table ends as the node becomes the
+    primary. Replicas keep the rows they have and get nothing more for it, and
+    the cleaner deletes the history after
+    `replication.primary.cleaner.dropped.table.cooloff`. If the table was also
+    converted back to WAL, it starts a new history and replicas need a new
+    checkpoint copy of it.
+  - The file ends the histories of the tables it lists and no others: a listed
+    table that needs no confirmation is ignored with a log line, and one that
+    needs it and is not listed still fences the node. It does not replace
+    `_migrate_primary`: a node that is also behind the store on another table, or
+    does not own the store, needs both files, and catches up first. The node
+    removes the file once the index that ends the histories is committed; if it
+    cannot, it fences itself, because a file left behind would confirm a later
+    conversion too.
+  - A converted table that was then dropped while replication was off needs the
+    confirmation while its directory waits for the purge job. Once the directory
+    is gone, the node looks like one that lost the table: it is behind the store
+    (guardrail 6), and with `_migrate_primary` it creates the store's table again.
+    Drop it then. An ordinary DROP TABLE needs no operator step while the
+    directory is there.
 - Not in this version: views, materialized views, live views and non-WAL
   tables. They stay local to the node that created them, and a replica refuses
   to create a view or a materialized view. A primary logs an advisory for the
@@ -116,7 +137,7 @@ whose lease is current: `isReadOnlyMode()` is false in the `PRIMARY` role only.
 | `PRIMARY_CATCHUP` | configured as primary and not writable now: still applying what the store holds, waiting for the lease or for the store to answer, or a primary whose lease lapsed and is not renewed yet |
 | `PRIMARY` | holds a current lease; accepts writes and uploads them |
 | `REPLICA` | follows the store; refuses writes |
-| `FENCED` | a primary that lost the lease, may not take the store over without `_migrate_primary`, found diverging history or another database in the store, or lost its coordinator; read-only until restarted |
+| `FENCED` | a primary that lost the lease, may not take the store over without `_migrate_primary`, holds a table whose stored history only the operator may end (`_end_table_history`), found diverging history or another database in the store, or lost its coordinator; read-only until restarted |
 
 Refused writes fail with `replica access is read-only`, the message QuestDB
 uses for every read-only refusal. QWP clients see the primary-catch-up role on
@@ -221,7 +242,8 @@ them.
    uploaded, after a failover) fences itself and uploads none of it. So does a
    node whose copy of a table is not the store's table at all: a copy from
    before the table's conversion to WAL, or a table of its own that got the same
-   directory name. The fence reason names the table. On a replica, the table
+   directory name. The fence reason names every such table; only a table listed
+   in `_end_table_history` passes, see "What replicates". On a replica, the table
    that differs stops replicating and the log says so; the node stays a replica
    and keeps serving its local rows of that table, so it must be re-seeded.
 8. **DataID.** A node only joins a store of the same database. A replica adopts
