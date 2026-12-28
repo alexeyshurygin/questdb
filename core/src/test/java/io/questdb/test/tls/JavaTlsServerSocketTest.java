@@ -288,7 +288,7 @@ public class JavaTlsServerSocketTest {
                 final var hello = Arrays.copyOf(header, MAX_RECORD);
                 transport.toServer.append(hello, 0, hello.length - 1);
                 assertEquals("the engine waits for the rest", 0, server.recv(buf, MEMORY_BUF_SIZE));
-                assertEquals(hello.length - 1, transport.tlsMemory());
+                assertHeldForPartialRecord(hello.length - 1, transport.tlsMemory());
                 transport.toServer.append(hello, hello.length - 1, 1);
                 assertEquals(-1, server.recv(buf, MEMORY_BUF_SIZE));
                 assertTrue(server.isHandshakeInProgress());
@@ -759,8 +759,8 @@ public class JavaTlsServerSocketTest {
             transport.toServer.append(partial, 0, partial.length - 1);
             assertEquals(0, server.recv(buf, MEMORY_BUF_SIZE));
             assertFalse(server.isMorePlaintextBuffered());
-            final var held = unsent + MAX_RECORD_PLAINTEXT + partial.length - 1;
-            assertEquals(held, transport.tlsMemory());
+            final var held = transport.tlsMemory();
+            assertHeldForPartialRecord(partial.length - 1, held - unsent - MAX_RECORD_PLAINTEXT);
             assertTrue("held=" + held, held <= MEMORY_BOUND && held > MEMORY_BOUND - 100);
         });
     }
@@ -1480,6 +1480,31 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
+    public void testMemoryLimitDoesNotFailTrimming() throws Exception {
+        // recv() may use what it reads into and not one byte more. What it leaves pending then has no room for a block
+        // of its own and stays in the old one, which shrinks.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var first = pattern(1_000, 0);
+            final var second = pattern(8_000, 1);
+            client.write(first);
+            final var record = client.encrypt(second);
+            transport.toServer.append(record, 0, 100);
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + MAX_READ);
+            try {
+                assertEquals(first.length, server.recv(buf, MAX_READ));
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            assertNativeBytes(first, buf);
+            assertEquals(100, transport.tlsMemory());
+            transport.toServer.append(record, 100, record.length - 100);
+            assertEquals(second.length, server.recv(buf, MEMORY_BUF_SIZE));
+            assertNativeBytes(second, buf);
+            assertEquals(0, transport.tlsMemory());
+        });
+    }
+
+    @Test
     public void testMemoryLimitFailsSend() throws Exception {
         assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
             putBytes(buf, pattern(100, 0));
@@ -1637,7 +1662,7 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
-    public void testPartialRecordHoldsOnlyItsBytes() throws Exception {
+    public void testPartialRecordHoldsMemoryInProportionToItsBytes() throws Exception {
         // The memory follows the bytes that have arrived, not the length the record claims
         final var claimedMaximum = Arrays.copyOf(forgedRecord(MAX_RECORD - 5), MAX_RECORD - 1);
         for (var bufferLen : new int[]{1, 100, MEMORY_BUF_SIZE}) {
@@ -1652,7 +1677,7 @@ public class JavaTlsServerSocketTest {
                         for (var i = 0; i < 2; i++) {
                             assertEquals(0, server.recv(buf, bufferLen));
                             assertFalse(server.isMorePlaintextBuffered());
-                            assertEquals(arrived, transport.tlsMemory());
+                            assertHeldForPartialRecord(arrived, transport.tlsMemory());
                         }
                     }
                     transport.toServer.append(record, arrived, record.length - arrived);
@@ -1672,7 +1697,7 @@ public class JavaTlsServerSocketTest {
                         arrived = cut;
                         assertEquals(0, server.recv(buf, bufferLen));
                         assertFalse(server.isMorePlaintextBuffered());
-                        assertEquals(arrived, transport.tlsMemory());
+                        assertHeldForPartialRecord(arrived, transport.tlsMemory());
                     }
                 });
             }
@@ -1763,7 +1788,7 @@ public class JavaTlsServerSocketTest {
     }
 
     @Test
-    public void testRecvDecryptsEveryBufferedRecordWithOneRead() throws Exception {
+    public void testRecvDecryptsEveryBufferedRecordWithoutFurtherReads() throws Exception {
         for (var protocol : new String[]{TLS_12, TLS_13}) {
             assertWithMemoryHandshake(-1, protocol, (client, server, transport, buf) -> {
                 for (var records : new int[]{1, 2, 100, 1_000}) {
@@ -1773,10 +1798,13 @@ public class JavaTlsServerSocketTest {
                         client.write(data);
                         expected.writeBytes(data);
                     }
+                    // after the short reads before it, a read asks for one record's worth; when that much is there,
+                    // the next one asks for more
+                    final var expectedReads = transport.toServer.available() < MAX_RECORD ? 1 : 2;
                     final var callsBefore = transport.recvCalls;
                     assertEquals(expected.size(), server.recv(buf, MEMORY_BUF_SIZE));
                     assertNativeBytes(expected.toByteArray(), buf);
-                    assertEquals("reads for " + records + " records", 1, transport.recvCalls - callsBefore);
+                    assertEquals("reads for " + records + " records", expectedReads, transport.recvCalls - callsBefore);
                     assertFalse(server.isMorePlaintextBuffered());
                 }
             });
@@ -1831,6 +1859,61 @@ public class JavaTlsServerSocketTest {
                 }
             });
         }
+    }
+
+    @Test
+    public void testRecvKeepsBufferWhileRecordArrivesInPieces() throws Exception {
+        // A full record in network segments: once a quarter of the buffer is taken, the pieces find it in place.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            final var segment = 1_448;
+            final var data = pattern(MAX_RECORD_PLAINTEXT, 0);
+            for (var round = 0; round < 3; round++) {
+                final var record = client.encrypt(data);
+                for (var lo = 0; lo + segment < record.length; lo += segment) {
+                    transport.toServer.append(record, lo, segment);
+                    assertEquals(0, server.recv(buf, MEMORY_BUF_SIZE));
+                    final var arrived = lo + segment;
+                    assertEquals("arrived=" + arrived, arrived > MAX_RECORD / 4 ? MAX_RECORD : arrived, transport.tlsMemory());
+                }
+                final var rest = record.length % segment;
+                transport.toServer.append(record, record.length - rest, rest);
+                assertEquals(data.length, server.recv(buf, MEMORY_BUF_SIZE));
+                assertNativeBytes(data, buf);
+                assertEquals(0, transport.tlsMemory());
+            }
+        });
+    }
+
+    @Test
+    public void testRecvReadSizeFollowsTraffic() throws Exception {
+        // Small messages get a buffer of one record. When bulk data follows, the reads grow to the full size at once.
+        assertWithMemoryHandshake(-1, TLS_13, (client, server, transport, buf) -> {
+            for (var round = 0; round < 3; round++) {
+                for (var i = 0; i < 3; i++) {
+                    client.write(new byte[]{1});
+                    assertEquals(1, server.recv(buf, MEMORY_BUF_SIZE));
+                }
+                client.write(new byte[]{1});
+                transport.maxTlsMemory = 0;
+                assertEquals(1, server.recv(buf, MEMORY_BUF_SIZE));
+                assertEquals(MAX_RECORD, transport.maxTlsMemory);
+
+                final var data = pattern(16 * MAX_RECORD_PLAINTEXT, 0);
+                client.write(data);
+                final var wireSize = transport.toServer.available();
+                final var bigBuf = Unsafe.malloc(wireSize, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    final var callsBefore = transport.recvCalls;
+                    assertEquals(data.length, server.recv(bigBuf, wireSize));
+                    assertNativeBytes(data, bigBuf);
+                    assertEquals(MAX_READ, transport.maxTlsMemory);
+                    final var reads = transport.recvCalls - callsBefore;
+                    assertTrue("reads=" + reads, reads <= 3 + wireSize / (MAX_READ - MAX_RECORD));
+                } finally {
+                    Unsafe.free(bigBuf, wireSize, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
     }
 
     @Test
@@ -2512,6 +2595,13 @@ public class JavaTlsServerSocketTest {
                 Net.close(serverFd);
             }
         });
+    }
+
+    /**
+     * The buffer of a record that has arrived in part takes up to four times its bytes, but no more than a record.
+     */
+    private static void assertHeldForPartialRecord(int arrived, long held) {
+        assertTrue("arrived=" + arrived + ", held=" + held, held >= arrived && held <= Math.min(4L * arrived, MAX_RECORD));
     }
 
     private static void assertNativeBytes(byte[] expected, long address) {

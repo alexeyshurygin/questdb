@@ -55,7 +55,8 @@ import java.nio.ByteBuffer;
  * {@link #wantsTlsWrite()} reports them and {@link #tlsIO(int)} flushes them when the socket becomes writable.
  * <p>
  * Buffers live for the length of a call. When a call returns, the socket keeps the bytes that are really pending and
- * frees the rest, so an idle connection holds no buffer memory. Three kinds of bytes can be pending:
+ * frees the rest, so an idle connection holds no buffer memory. Only the input buffer may stay larger than its bytes,
+ * up to four times, while a record is on its way. Three kinds of bytes can be pending:
  * <ul>
  * <li>input: a record that has arrived in part, or, when the caller's buffer was too small, what is left of at most
  * one record's worth of ciphertext and plaintext: up to {@value #MAX_RECORD_BYTES} bytes together;</li>
@@ -136,6 +137,10 @@ public final class JavaTlsServerSocket implements Socket {
     private int outputCapacity;
     private long outputPtr;
     private int outputSize;
+    // How much ciphertext the next read may bring the buffer to: twice what the last read brought, or four times when
+    // that was all it asked for, from one record to MAX_INPUT_BYTES. Some allocators take longer for a block
+    // of 64 KiB than for one of a record, which shows when each call brings a small message.
+    private int readSize;
     private SSLEngine sslEngine;
     // Plaintext that the caller of recv() had no room for: [stagedLo, stagedHi) of the buffer at stagedPtr.
     private int stagedCapacity;
@@ -380,6 +385,24 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
+     * Moves {@code size} bytes at offset {@code lo} to a block of their size and frees the old one. That copies the
+     * bytes once, where moving them to the front and shrinking the block copies them twice. The method never throws:
+     * when the memory limit leaves no room for both blocks, it shrinks the old one.
+     */
+    private static long moveToOwnBlock(long ptr, int capacity, int lo, int size) {
+        final long newPtr;
+        try {
+            newPtr = Unsafe.malloc(size, MemoryTag.NATIVE_TLS_RSS);
+        } catch (CairoException e) {
+            Vect.memmove(ptr, ptr + lo, size);
+            return shrink(ptr, capacity, size);
+        }
+        Vect.memcpy(newPtr, ptr + lo, size);
+        Unsafe.free(ptr, capacity, MemoryTag.NATIVE_TLS_RSS);
+        return newPtr;
+    }
+
+    /**
      * Points {@code buffer} at native memory. The engine sees the buffer for one call only: each use sets it anew, as
      * the memory may have moved or gone since.
      */
@@ -497,6 +520,7 @@ public final class JavaTlsServerSocket implements Socket {
     private void completeHandshake() {
         assert state == STATE_HANDSHAKE;
         state = STATE_TLS;
+        readSize = MAX_INPUT_BYTES;
         morePlaintextBuffered = isRecordBuffered();
     }
 
@@ -641,13 +665,14 @@ public final class JavaTlsServerSocket implements Socket {
     }
 
     /**
-     * Bytes that wait for the socket get a buffer of their own size. For whole records and staged plaintext the worker
-     * comes right back, maybe for a few bytes of them at a time: their buffers are trimmed when half of one is free, so
-     * that a record is not moved once per call, or when the two take more than one record together.
+     * Whole records and staged plaintext bring the worker right back, maybe for a few bytes of them at a time: their
+     * buffers are trimmed when half of one is free, so that a record is not moved once per call. A part of a record
+     * waits for the socket, which may bring the rest in many small pieces: its buffer is trimmed when three quarters
+     * of it are free, so that most pieces find it in place. In any case the two buffers take no more than one record
+     * together.
      */
     private boolean isWorthTrimming(int pending, int capacity) {
-        return pending < capacity && (!morePlaintextBuffered
-                || pending <= capacity / 2
+        return pending < capacity && (pending <= capacity / (morePlaintextBuffered ? 2 : 4)
                 || inputCapacity + stagedCapacity > MAX_RECORD_BYTES);
     }
 
@@ -692,7 +717,7 @@ public final class JavaTlsServerSocket implements Socket {
      */
     private int readFromSocket(int room) throws SSLException {
         final var pending = inputHi - inputLo;
-        final var limit = Math.max(MAX_RECORD_BYTES, Math.min(room, MAX_INPUT_BYTES));
+        final var limit = Math.max(MAX_RECORD_BYTES, Math.min(room, readSize));
         if (pending >= limit) {
             throw new SSLException("TLS record does not fit into the input buffer");
         }
@@ -709,10 +734,11 @@ public final class JavaTlsServerSocket implements Socket {
         }
         final var requested = Math.min(inputCapacity, limit) - pending;
         final var n = delegate.recv(inputPtr + pending, requested);
+        isSocketDrained = n < requested;
         if (n > 0) {
             inputHi += n;
+            readSize = Math.min(MAX_INPUT_BYTES, Math.max(MAX_RECORD_BYTES, (isSocketDrained ? 2 : 4) * n));
         }
-        isSocketDrained = n < requested;
         return n;
     }
 
@@ -904,8 +930,7 @@ public final class JavaTlsServerSocket implements Socket {
             inputPtr = Unsafe.free(inputPtr, inputCapacity, MemoryTag.NATIVE_TLS_RSS);
             inputCapacity = 0;
         } else if (isWorthTrimming(pending, inputCapacity)) {
-            Vect.memmove(inputPtr, inputPtr + inputLo, pending);
-            inputPtr = shrink(inputPtr, inputCapacity, pending);
+            inputPtr = moveToOwnBlock(inputPtr, inputCapacity, inputLo, pending);
             inputCapacity = pending;
         } else {
             return;
@@ -929,8 +954,7 @@ public final class JavaTlsServerSocket implements Socket {
             stagedPtr = Unsafe.free(stagedPtr, stagedCapacity, MemoryTag.NATIVE_TLS_RSS);
             stagedCapacity = 0;
         } else if (isWorthTrimming(pending, stagedCapacity)) {
-            Vect.memmove(stagedPtr, stagedPtr + stagedLo, pending);
-            stagedPtr = shrink(stagedPtr, stagedCapacity, pending);
+            stagedPtr = moveToOwnBlock(stagedPtr, stagedCapacity, stagedLo, pending);
             stagedCapacity = pending;
         } else {
             return;
@@ -955,7 +979,7 @@ public final class JavaTlsServerSocket implements Socket {
      */
     private SSLEngineResult wrap(ByteBuffer source) throws SSLException {
         // the engine refuses less room than its packet size, however short the record is
-        var room = Math.min(initialBufferCapacity, sslEngine.getSession().getPacketBufferSize());
+        var room = Math.min(initialBufferCapacity, MAX_RECORD_BYTES);
         for (; ; ) {
             final var needed = outputSize + room;
             if (outputCapacity < needed) {
@@ -1013,7 +1037,9 @@ public final class JavaTlsServerSocket implements Socket {
         final var n = delegate.send(outputPtr, outputSize);
         if (n > 0) {
             outputSize -= n;
-            Vect.memmove(outputPtr, outputPtr + n, outputSize);
+            if (outputSize > 0) {
+                Vect.memmove(outputPtr, outputPtr + n, outputSize);
+            }
         }
         return n;
     }

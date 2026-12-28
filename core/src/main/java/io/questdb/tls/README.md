@@ -34,13 +34,16 @@ TLS support follows the **overlay pattern**:
    Buffers are native memory (`NATIVE_TLS_RSS`) and live for the length of a
    call. `recv()` reads up to 64 KiB of ciphertext at once, as much as the caller
    has room for in plaintext and one record in any case, and decrypts every whole
-   record before it goes back to the socket. When the caller's receive buffer is
-   smaller than a record, the socket stages the decrypted record and hands it out
-   over several `recv()` calls. Between calls a connection keeps only the bytes
-   that are pending: an idle one holds nothing, any other at most 53 KiB. That is
-   one record (16,709 bytes) of input, 20 KiB of unsent output and one record of
-   plaintext that `send()` has encrypted and not reported yet. The socket closes a
-   connection rather than queue more than that.
+   record before it goes back to the socket. After a small read it asks for less
+   next time, down to one record. When the caller's receive buffer is smaller than
+   a record, the socket stages the decrypted record and hands it out over several
+   `recv()` calls. Between calls a connection keeps only the bytes that are
+   pending, and an idle one holds nothing. While a record is on its way, its buffer
+   may take up to four times the bytes that have arrived, but never more than the
+   longest record. A connection holds at most 53 KiB: one record (16,709 bytes) of
+   input, 20 KiB of unsent output and one record of plaintext that `send()` has
+   encrypted and not reported yet. The socket closes a connection rather than queue
+   more than that.
 
 5. **`PemReader`** -- loads PEM-encoded X.509 certificates and PKCS8 private
    keys to create an `SSLContext`.
