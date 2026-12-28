@@ -61,6 +61,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
@@ -716,6 +717,120 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testFailedLogFlushOfAnotherThreadDuringAnUploadKeepsTheTransaction() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("log-flush-race");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final AtomicReference<SeqTxnTracker> tracker = new AtomicReference<>();
+            final AtomicInteger flushes = new AtomicInteger();
+            final FilesFacade ff = new TestFilesFacadeImpl() {
+                @Override
+                public void fdatasync(long fd) {
+                    final SeqTxnTracker t = isThread(WORKER_THREAD) ? tracker.getAndSet(null) : null;
+                    if (t != null) {
+                        // A flush of the log by another thread fails after the upload looked at the fence. The
+                        // system reported the lost write to that thread: the flush of the upload succeeds.
+                        t.fenceDurableFrontier(CairoException.dataSyncFailureOfFd(this, fd, 5, "fdatasync", "injected fdatasync failure"));
+                        flushes.incrementAndGet();
+                    }
+                    super.fdatasync(fd);
+                }
+            };
+            final Supplier<CairoConfiguration> configuration = () -> new DefaultTestCairoConfiguration(dir + File.separator + "db", dir) {
+                // no writer flushes the log in this test, the upload has to
+                @Override
+                public long getAdaptiveCommitGroupWindowUs() {
+                    return 3_600_000_000L;
+                }
+
+                @Override
+                public int getCommitMode() {
+                    return CommitMode.ADAPTIVE;
+                }
+
+                @Override
+                public @NotNull FilesFacade getFilesFacade() {
+                    return ff;
+                }
+            };
+            final ReplicationConfigurationImpl config = config(dir, ReplicationRole.PRIMARY).setKeepaliveInterval(200).setRetryInterval(10);
+            try (Node node = newNode(config, store, configuration.get(), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                TestUtils.assertEventually(() -> Assert.assertEquals(0, entry(readIndex(store), "t").getLastTxn()), WAIT_SECONDS);
+            }
+            // after a restart the table's durable frontier is unset until somebody flushes the log
+            try (Node node = newNode(config, store, configuration.get(), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                final TableToken token = node.engine.verifyTableName("t");
+                final WalWriter writer = node.engine.getWalWriter(token);
+                try {
+                    tracker.set(node.engine.getTableSequencerAPI().getTxnTracker(token));
+                    final TableWriter.Row row = writer.newRow(1_704_067_200_000_000L);
+                    row.putLong(1, 1);
+                    row.append();
+                    writer.commit();
+                    TestUtils.assertEventually(() -> Assert.assertEquals(1, flushes.get()), WAIT_SECONDS);
+                    final long sequence = readIndex(store).getSequence();
+                    TestUtils.assertEventually(() -> Assert.assertTrue(readIndex(store).getSequence() >= sequence + 5), WAIT_SECONDS);
+                    Assert.assertEquals(1, node.engine.getTableSequencerAPI().lastTxn(token));
+                    Assert.assertEquals(0, node.service.getUploadedTxn(token));
+                    Assert.assertEquals(0, entry(readIndex(store), "t").getLastTxn());
+                } finally {
+                    try {
+                        writer.close();
+                    } catch (CairoException | CairoError ignore) {
+                        // the writer promised to flush what it committed, and the fence stops it
+                    }
+                }
+            }
+            Assert.assertEquals(0, entry(readIndex(store), "t").getLastTxn());
+            Assert.assertFalse(readIndex(store).isReleased());
+        });
+    }
+
+    @Test
+    public void testFailedLogFlushKeepsALaterDropToo() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("log-flush-drop");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final ReplicationConfigurationImpl config = config(dir, ReplicationRole.PRIMARY).setKeepaliveInterval(200).setRetryInterval(10);
+            try (Node node = newNode(config, store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                node.engine.execute("CREATE TABLE t (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-01', 1)");
+                awaitUploaded(node, "t", 1);
+                final TableToken token = node.engine.verifyTableName("t");
+                // a flush of the log that only logs its failure, as the close of a sequencer does
+                final SeqTxnTracker tracker = node.engine.getTableSequencerAPI().getTxnTracker(token);
+                tracker.fenceDurableFrontier(CairoException.dataSyncFailureOfFd(TestFilesFacadeImpl.INSTANCE, 0, 5, "fdatasync", "injected fdatasync failure"));
+                node.engine.execute("DROP TABLE t");
+                Assert.assertTrue(tracker.isDropped());
+                Assert.assertTrue(tracker.isDurableFrontierFenced());
+                // the log may lack what the failed flush lost, so the drop record after it does not go up
+                final long sequence = readIndex(store).getSequence();
+                TestUtils.assertEventually(() -> Assert.assertTrue(readIndex(store).getSequence() >= sequence + 5), WAIT_SECONDS);
+                Assert.assertFalse(entry(readIndex(store), "t").isDropped());
+                Assert.assertEquals(1, entry(readIndex(store), "t").getLastTxn());
+            }
+            Assert.assertFalse(readIndex(store).isReleased());
+            // the next start reads what the disk holds
+            try (Node node = newNode(config, store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                node.service.start();
+                TestUtils.assertEventually(() -> Assert.assertTrue(entry(readIndex(store), "t").isDropped()), WAIT_SECONDS);
+                Assert.assertEquals(2, entry(readIndex(store), "t").getLastTxn());
+            }
+        });
+    }
+
+    @Test
     public void testFailedOpenAtPromotionFencesWithoutStoppingTheEngine() throws Exception {
         assertPromotionFlushFailure(false);
     }
@@ -1159,6 +1274,74 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
                 final ReplicationIndex index = readIndex(store);
                 Assert.assertEquals("another-primary", index.getOwnerInstanceId());
                 Assert.assertEquals(1, index.getSequence());
+            }
+        });
+    }
+
+    @Test
+    public void testPassingTableLockErrorDelaysThePromotionFlush() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("lock-error-passing");
+            createAppliedTables(dir, "t");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final TableLockFaultFilesFacade ff = new TableLockFaultFilesFacade(5);
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, newConfiguration(dir, CommitMode.ADAPTIVE, ff), failure -> {
+            })) {
+                node.service.start();
+                awaitRole(node.engine, EngineRole.PRIMARY);
+                Assert.assertEquals(1, node.service.getPromotionFlushedTableCount());
+                Assert.assertEquals(5, ff.getFaultCount());
+                node.engine.execute("INSERT INTO t VALUES ('2024-01-02', 2)");
+                awaitUploaded(node, "t", 2);
+            }
+        });
+    }
+
+    @Test
+    public void testPermanentTableLockErrorFencesThePromotion() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("lock-error");
+            createAppliedTables(dir, "t");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final TableLockFaultFilesFacade ff = new TableLockFaultFilesFacade(Integer.MAX_VALUE);
+            final AtomicInteger durabilityFailures = new AtomicInteger();
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, newConfiguration(dir, CommitMode.ADAPTIVE, ff), failure -> durabilityFailures.incrementAndGet())) {
+                node.service.start();
+                // nobody holds the writer: waiting for it would keep the lease on a node that never opens writes
+                awaitRole(node.engine, EngineRole.FENCED);
+                TestUtils.assertContains(node.engine.getFenceReason(), "could not lock a table to flush it before this node becomes the primary [table=t, lockFile="
+                        + dir + File.separator + "db" + File.separator + node.engine.verifyTableName("t").getDirName() + ".lock, error=could not open the lock file]");
+                Assert.assertEquals(-1, node.service.getPromotionFlushedTableCount());
+                Assert.assertTrue(node.engine.isReadOnlyMode());
+                Assert.assertFalse(node.engine.isDurabilityFailed());
+                Assert.assertEquals(0, durabilityFailures.get());
+            }
+            Assert.assertFalse(readIndex(store).isReleased());
+        });
+    }
+
+    @Test
+    public void testTableLockOfAnotherProcessFencesThePromotion() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("lock-foreign");
+            createAppliedTables(dir, "t");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
+            long lockFd = -1;
+            try (Node node = newNode(config(dir, ReplicationRole.PRIMARY), store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            }); Path path = new Path()) {
+                // the lock belongs to the open file, so one that this test opens counts as another process's
+                path.of(dir).concat("db").concat(node.engine.verifyTableName("t"));
+                lockFd = TableUtils.lock(ff, TableUtils.lockName(path));
+                Assert.assertTrue(lockFd > -1);
+                node.service.start();
+                awaitRole(node.engine, EngineRole.FENCED);
+                TestUtils.assertContains(node.engine.getFenceReason(), "could not lock a table to flush it before this node becomes the primary [table=t, lockFile=" + path);
+                TestUtils.assertContains(node.engine.getFenceReason(), ".lock, error=another process holds the lock]");
+            } finally {
+                if (lockFd > -1) {
+                    ff.close(lockFd);
+                }
             }
         });
     }
@@ -1805,6 +1988,34 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testStuckPromotionFlushLetsTheLeaseLapse() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final String dir = newDir("stuck-flush");
+            createAppliedTables(dir, "t");
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final ReplicationConfigurationImpl config = config(dir, ReplicationRole.PRIMARY).setKeepaliveInterval(200);
+            try (Node node = newNode(config, store, newConfiguration(dir, CommitMode.ADAPTIVE, null), failure -> {
+            })) {
+                node.service.setPromotionFlushLimitForTesting(100);
+                try (TableWriter ignore = node.engine.getWriterUnsafe(node.engine.verifyTableName("t"), "test")) {
+                    node.service.start();
+                    awaitPromotionFlushWait(node, "t");
+                    // the flush waits for a writer that nobody gives back: past the limit no renewal goes out,
+                    // and another node may take the store over
+                    TestUtils.assertEventually(() -> Assert.assertTrue(node.engine.getNanoTime() - node.engine.getLeaseValidUntilNanos() >= 0), WAIT_SECONDS);
+                    Assert.assertEquals(EngineRole.PRIMARY_CATCHUP, node.engine.getRole());
+                    Assert.assertEquals(node.service.getInstanceId(), readIndex(store).getOwnerInstanceId());
+                    takeOver(store, "another-primary");
+                }
+                // the flush ends after all, and the first index write finds the new owner
+                awaitRole(node.engine, EngineRole.FENCED);
+                Assert.assertTrue(node.engine.isReadOnlyMode());
+                Assert.assertEquals("another-primary", readIndex(store).getOwnerInstanceId());
+            }
+        });
+    }
+
+    @Test
     public void testSyncReplicaOnceAppliesWhatTheIndexNames() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final String p = newDir("sync-primary");
@@ -2280,6 +2491,30 @@ public class ReplicationPrimaryEdgeCaseTest extends AbstractTest {
 
         private void arm() {
             isArmed.set(true);
+        }
+
+        private int getFaultCount() {
+            return faultCount.get();
+        }
+    }
+
+    // fails to open the lock file of a table, as without the permission to write it, the given number of
+    // times; only for the coordinator, whose promotion flush locks the table's writer
+    private static final class TableLockFaultFilesFacade extends TestFilesFacadeImpl {
+        private final AtomicInteger faultCount = new AtomicInteger();
+        private final int faultLimit;
+
+        private TableLockFaultFilesFacade(int faultLimit) {
+            this.faultLimit = faultLimit;
+        }
+
+        @Override
+        public long openRWNoCache(LPSZ name, int opts) {
+            if (isThread(COORDINATOR_THREAD) && Utf8s.endsWithAscii(name, ".lock") && faultCount.get() < faultLimit) {
+                faultCount.incrementAndGet();
+                return -1;
+            }
+            return super.openRWNoCache(name, opts);
         }
 
         private int getFaultCount() {

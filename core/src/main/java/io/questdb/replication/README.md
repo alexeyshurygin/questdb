@@ -46,7 +46,9 @@ does not leave a table suspended. And a node that becomes the primary under
 `adaptive` flushes the files and the sequencer log of every replicated table
 once before it admits writes; if that flush fails, the server stops. The flush
 waits for the WAL apply in progress on each table and holds back the next one;
-the node renews its lease meanwhile.
+the node renews its lease meanwhile, for as long as guardrail 2 allows. A table
+that cannot be locked although nobody uses it (its `.lock` file cannot be opened,
+or another process holds it) fences the node after a few seconds, with the reason.
 
 The `access_key_id`/`secret_access_key`/`session_token` keys of the store string
 are optional. Without them the S3 client reads `AWS_ACCESS_KEY_ID`,
@@ -203,7 +205,8 @@ them.
    size and the request settings allow. When none of that happens for a minute
    (or 20 keepalive intervals, or the time a request may take with all its
    retries, if longer), the lease is left to lapse, so a node that replicates
-   nothing does not stay the writable primary. A lapsed primary becomes
+   nothing does not stay the writable primary. The flush before a new primary
+   opens writes has ten times as long for each table. A lapsed primary becomes
    writable again by itself, and only through an index write the store accepts:
    the store accepts it only if no other node wrote the index in between. If one
    did, the node fences itself and leaves the store as that node wrote it. A

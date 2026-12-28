@@ -33,6 +33,7 @@ import io.questdb.cairo.DatabaseCheckpointAgent;
 import io.questdb.cairo.DurableEpochManifest;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
@@ -104,6 +105,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      */
     public static final String MIGRATE_PRIMARY_FILE = "_migrate_primary";
     // how long the promotion flush waits before it asks again for a writer that is busy: the first wait and the longest
+    // attempts to lock a table that nobody in this process holds, about three seconds
+    private static final int PROMOTION_FLUSH_LOCK_ERROR_LIMIT = 20;
     private static final long PROMOTION_FLUSH_LOCK_RETRY_MAX_MILLIS = 200;
     private static final long PROMOTION_FLUSH_LOCK_RETRY_MILLIS = 5;
     private static final long UPLOAD_BATCH = 10_000;
@@ -201,6 +204,8 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     private long nextCleanerRunNanos;
     // -1 until this node became the primary; then the number of tables its promotion flush covered
     private volatile int promotionFlushedTableCount = -1;
+    // the stall limit while the promotion flush runs, which passes through no loop and sends no request
+    private volatile long promotionFlushLimitMillis;
     private volatile long sequence;
     // how long the lease keeper renews for a coordinator that shows no sign of life
     private volatile long stallLimitMillis;
@@ -227,6 +232,7 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         this.cleaner = new WalCleaner(config, this.store);
         // longer than any request that is not an upload may take with all its attempts and the pauses between them
         this.stallLimitMillis = Math.max(60_000, Math.max(20 * config.getKeepaliveInterval(), requestTimeLimitMillis()));
+        this.promotionFlushLimitMillis = 10 * stallLimitMillis;
         this.configuredCheckpointListener = cairoConfig.getCheckpointListener();
         this.pins = isPrimary ? null : new ReplicaSegmentPins(10 * 60_000L);
         this.policy = new ReplicationWalDirectoryPolicy(cairoConfig.getFilesFacade(), cairoConfig.getSystemTableNamePrefix(), isPrimary ? this : null, pins);
@@ -492,6 +498,15 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
     @TestOnly
     public void setEngineCloseHookForTesting(Runnable hook) {
         this.engineCloseHook = hook;
+    }
+
+    /**
+     * Test seam: like {@link #setStallLimitForTesting}, while the flush that precedes the opening of writes
+     * finishes no table.
+     */
+    @TestOnly
+    public void setPromotionFlushLimitForTesting(long millis) {
+        this.promotionFlushLimitMillis = millis;
     }
 
     /**
@@ -921,7 +936,7 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * The WAL apply job is at work meanwhile: a node that restarts with WAL left to apply writes its
      * tables as it catches up. One filesystem-wide sync, where the platform has it, needs no writer kept
      * out; what remains is done table by table, see {@link #flushTableForPromotion}. The lease keeper
-     * renews the lease all the while.
+     * renews the lease meanwhile, as long as the flush gets on with its tables: see {@link #leaseKeeperMain}.
      *
      * @return false when the service stopped, or another node took the lease, before the tables were flushed
      */
@@ -954,6 +969,7 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                 if (!flushTableForPromotion(tables.getQuick(i))) {
                     return false;
                 }
+                store.touch();
             }
         } catch (Throwable th) {
             LOG.critical().$("could not flush the tables as this node becomes the primary [error=").$(th).I$();
@@ -979,6 +995,10 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * progress, not as long as the backlog. The lock carries the WAL apply's own reason: the job then
      * takes the table for one that another apply is serving and leaves it alone, and the notification sent
      * at the end is the one that other apply would send.
+     * <p>
+     * A writer that somebody holds is waited for. A table that nobody holds and that cannot be locked all the
+     * same has a lock file this node cannot open, or that another process has locked: after a few attempts
+     * the promotion fails with that reason.
      *
      * @return false when the service stopped, or another node took the lease, before the table was flushed
      */
@@ -988,10 +1008,16 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         engine.setWalApplyPausedTable(token);
         try {
             long pauseMillis = PROMOTION_FLUSH_LOCK_RETRY_MILLIS;
+            int lockErrorCount = 0;
             while (isRunning && isLeaseHeld) {
-                if (engine.lockTableWriter(token, TableUtils.WAL_2_TABLE_WRITE_REASON) == null) {
+                final String busyReason = engine.lockTableWriter(token, TableUtils.WAL_2_TABLE_WRITE_REASON);
+                if (busyReason == null) {
                     isLocked = true;
                     break;
+                }
+                lockErrorCount = WriterPool.OWNERSHIP_REASON_MISSING.equals(busyReason) ? lockErrorCount + 1 : 0;
+                if (lockErrorCount == PROMOTION_FLUSH_LOCK_ERROR_LIMIT) {
+                    throw tableLockError(token);
                 }
                 if (pauseMillis == PROMOTION_FLUSH_LOCK_RETRY_MILLIS) {
                     LOG.info().$("waiting for the writer of a table to flush the table before this node becomes the primary [table=").$(token).I$();
@@ -1124,7 +1150,9 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
      * return, listings deliver keys, or an upload is within the time its size allows. When none of
      * that happens for the stall limit, the coordinator is stuck, nothing is being replicated, and the
      * lease is left to lapse: the node turns read-only and another node can take the store over. The
-     * flush that precedes the opening of writes is no stall, however long it takes.
+     * flush that precedes the opening of writes shows progress only with each table it finishes, and has ten
+     * times as long for that. A node whose flush ends after its lease lapsed opens no writes before the store
+     * accepts a renewal.
      */
     private void leaseKeeperMain() {
         final long dueNanos = TimeUnit.MILLISECONDS.toNanos(config.getKeepaliveInterval());
@@ -1132,11 +1160,12 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         boolean isStalled = false;
         try {
             while (!isLeaseKeeperStopped && !isCrashed && engine.getRole() != ReplicatedCairoEngine.EngineRole.FENCED) {
-                final long idleNanos = isPromotionFlushRunning ? 0 : store.getIdleNanos();
+                final long idleNanos = store.getIdleNanos();
+                final long limitMillis = isPromotionFlushRunning ? promotionFlushLimitMillis : stallLimitMillis;
                 if (!isLeaseHeld) {
                     // another node took the lease before this one opened writes; the coordinator waits for it again
                     isStalled = false;
-                } else if (idleNanos >= TimeUnit.MILLISECONDS.toNanos(stallLimitMillis)) {
+                } else if (idleNanos >= TimeUnit.MILLISECONDS.toNanos(limitMillis)) {
                     if (!isStalled) {
                         isStalled = true;
                         LOG.critical().$("the replication coordinator made no progress, its lease is left to lapse [idleMs=")
@@ -1189,6 +1218,23 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         isLeaseHeld = false;
         engine.setRole(ReplicatedCairoEngine.EngineRole.FENCED, reason);
         isRunning = false;
+    }
+
+    // what keeps this node from locking a table whose writer nobody in this process holds
+    private CairoException tableLockError(TableToken token) {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path lockFile = new Path()) {
+            TableUtils.lockName(lockFile.of(engine.getConfiguration().getDbRoot()).concat(token));
+            final long fd = ff.openRWNoCache(lockFile.$(), CairoConfiguration.O_NONE);
+            final int errno = fd < 0 ? ff.errno() : 0;
+            if (fd > -1) {
+                ff.close(fd);
+            }
+            return CairoException.critical(errno).put("could not lock a table to flush it before this node becomes the primary [table=").put(token.getTableName())
+                    .put(", lockFile=").put(lockFile)
+                    .put(", error=").put(fd < 0 ? "could not open the lock file" : "another process holds the lock")
+                    .put(']');
+        }
     }
 
     // another node committed an index after the one this node last saw
@@ -1329,17 +1375,23 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         }
     }
 
-    // under SYNC and ADAPTIVE, only what is durable locally: a crash could cut the rest and reissue its numbers
+    // Under SYNC and ADAPTIVE, only what is durable locally: a crash could cut the rest and reissue its
+    // numbers. Once a flush of the table's log failed, nothing more of the table goes up. In production that
+    // stops the process; where the engine outlives it, another flush can succeed without having written what
+    // the failed one lost.
     private long durableTarget(TableUploader u, long last) {
         // the engine resolves the mode: a primary runs the configured one
         final int commitMode = engine.getResolvedCommitMode();
         if (commitMode == CommitMode.ADAPTIVE || commitMode == CommitMode.SYNC) {
             final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTrackerIfExists(u.getToken());
-            // A dropped table has no frontier to wait for. The drop flushed the log, its record is the
-            // last one, and no writer flushes the table again; an apply still running when the drop
-            // landed can publish a save point afterwards and leave the frontier below the drop for good.
-            if (tracker != null && !tracker.isDropped()) {
-                final long pending = u.getPendingTxn();
+            final long pending = u.getPendingTxn();
+            if (tracker != null && tracker.isDropped()) {
+                // A dropped table has no frontier to wait for. The drop flushed the log, its record is the
+                // last one, and no writer flushes the table again; an apply still running when the drop
+                // landed can publish a save point afterwards and leave the frontier below the drop for good.
+                return tracker.isDurableFrontierFenced() ? pending : last;
+            }
+            if (tracker != null) {
                 final long durable = tracker.getLocalDurableSeqTxn();
                 if (last <= pending || durable >= last) {
                     return last;
@@ -1348,26 +1400,25 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                     return durable;
                 }
                 if (tracker.isDurableFrontierFenced()) {
-                    // A flush of this log failed. In production that stopped the process; where the engine
-                    // outlives it, another flush can succeed without having written what the failed one lost,
-                    // so nothing more of the table goes up.
                     return pending;
                 }
                 // The frontier says nothing about the records after the uploaded ones: no writer flushed
                 // the log since the start, or the uploads ran ahead of it. Those records may be in the
                 // page cache only, so the log is flushed here, from the first of them on, before any goes
                 // up. The writers made their own segment files durable before they sequenced.
-                final long covered;
+                long covered;
                 try {
                     covered = engine.getTableSequencerAPI().fdatasyncTxnLog(u.getToken(), pending + 1);
                 } catch (CairoException e) {
-                    if (e.isTableDropped()) {
-                        // dropped, with a tracker that does not say so: the drop flushed the log, as above
-                        return last;
+                    if (!e.isTableDropped()) {
+                        throw e;
                     }
-                    throw e;
+                    // dropped, with a tracker that did not say so: the drop flushed the log, as above
+                    covered = last;
                 }
-                return Math.max(pending, Math.min(last, covered));
+                // The flush of another thread can have failed since the check above. The system reports a
+                // lost write once, so this flush succeeded all the same.
+                return tracker.isDurableFrontierFenced() ? pending : Math.max(pending, Math.min(last, covered));
             }
         }
         return last;
