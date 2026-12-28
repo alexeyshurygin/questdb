@@ -60,6 +60,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
@@ -590,7 +591,7 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
             // and the permission to take over ends no history
             try (Node node = newNode("p", primaryConfig(), store)) {
                 allowPromotion(node);
-                assertFenced(node, "this node's copy of a table is not the one the object store holds [table=t2, dirName=" + endedDir + ", isWal=false, storeLastTxn=1]");
+                assertFenced(node, " and restart it: [table=t2, dirName=" + endedDir + ", isWal=false, storeLastTxn=1]");
                 Assert.assertTrue(Files.exists(node.marker()));
             }
             assertSameIndex(before, readIndex(store));
@@ -707,7 +708,7 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                         throw new RuntimeException(e);
                     }
                 });
-                assertFenced(node, "this node's copy of a table is not the one the object store holds [table=t, ");
+                assertFenced(node, " and restart it: [table=t, ");
             }
             assertSameIndex(before, readIndex(store));
         });
@@ -737,16 +738,16 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
 
             // the store's own primary, which lacks nothing, ends no history unasked; it names every table and both ways out
             try (Node node = newNode("p", primaryConfig(), store)) {
-                assertFenced(node, "this node's copy of a table is not the one the object store holds [table=t, dirName=" + tDir
-                        + ", isWal=false, storeLastTxn=1], [table=u, dirName=" + uDir + ", isWal=true, storeLastTxn=1]; bootstrap this node from a checkpoint copy, or, if"
+                assertFenced(node, "this node's copy of a table is not the one the object store holds; bootstrap this node from a checkpoint copy, or, if"
                         + " this node's copy is to replace the store's, write the dirName of each such table on a line of its own to a file "
-                        + ReplicationService.END_TABLE_HISTORY_FILE + " in " + node.dir + " and restart it");
+                        + ReplicationService.END_TABLE_HISTORY_FILE + " in " + node.dir + " and restart it: [table=t, dirName=" + tDir
+                        + ", isWal=false, storeLastTxn=1], [table=u, dirName=" + uDir + ", isWal=true, storeLastTxn=1]");
             }
             assertSameIndex(before, readIndex(store));
             // a table that the file leaves out still stops it, and a name that is no such table changes nothing
             try (Node node = newNode("p", primaryConfig(), store)) {
                 confirmEndOfHistory(node, tDir, keptDir, "no-such-table~9");
-                assertFenced(node, "this node's copy of a table is not the one the object store holds [table=u, dirName=" + uDir + ", isWal=true, storeLastTxn=1]; ");
+                assertFenced(node, " and restart it: [table=u, dirName=" + uDir + ", isWal=true, storeLastTxn=1]");
                 Assert.assertFalse(node.engine.getFenceReason(), node.engine.getFenceReason().contains(tDir));
                 Assert.assertTrue(Files.exists(node.confirmation()));
             }
@@ -777,6 +778,40 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
     }
 
     @Test
+    public void testConvertedTablesAreAllLoggedWithBothWaysOut() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // more tables than one log record holds: it is cut at 4 KiB
+            final int tableCount = 60;
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final List<String> tables = new ArrayList<>();
+            final List<String> dirNames = new ArrayList<>();
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                for (int i = 0; i < tableCount; i++) {
+                    tables.add("converted_table_" + i);
+                    dirNames.add(createUploaded(node, store, tables.get(i)));
+                }
+            }
+            convertTables("p", tables, "BYPASS WAL");
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (Node node = newNode("p", primaryConfig(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.FENCED);
+                capture.drain();
+                for (int i = 0; i < tableCount; i++) {
+                    capture.assertLogged("[table=" + tables.get(i) + ", dirName=" + dirNames.get(i) + ", isWal=false, storeLastTxn=1]");
+                }
+                capture.assertLogged("bootstrap this node from a checkpoint copy, or, if this node's copy is to replace the store's, write the dirName of"
+                        + " each such table on a line of its own to a file " + ReplicationService.END_TABLE_HISTORY_FILE + " in " + node.dir + " and restart it");
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testConvertedTableThatWasDroppedEndsItsStoredHistoryOnlyWhenConfirmed() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final MemoryObjectStore store = new MemoryObjectStore();
@@ -799,7 +834,7 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
             final ReplicationIndex before = readIndex(store);
             // the ordinary drop is none of the operator's business
             try (Node node = newNode("p", primaryConfig(), store)) {
-                assertFenced(node, "this node's copy of a table is not the one the object store holds [table=t, dirName=" + dir + ", isWal=true, storeLastTxn=1]; ");
+                assertFenced(node, " and restart it: [table=t, dirName=" + dir + ", isWal=true, storeLastTxn=1]");
             }
             assertSameIndex(before, readIndex(store));
             try (Node node = newNode("p", primaryConfig(), store)) {
@@ -1476,8 +1511,8 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                             allowPromotion(node);
                         }
                         final TableToken token = node.engine.verifyTableName("t");
-                        assertFenced(node, "this node's copy of a table is not the one the object store holds [table=t, dirName="
-                                + token.getDirName() + ", isWal=" + token.isWal() + ", storeLastTxn=1]; bootstrap this node from a checkpoint copy");
+                        assertFenced(node, " and restart it: [table=t, dirName="
+                                + token.getDirName() + ", isWal=" + token.isWal() + ", storeLastTxn=1]");
                         Assert.assertEquals(isPromotionAllowed, Files.exists(node.marker()));
                     }
                     assertSameIndex(cleaned, readIndex(store));
@@ -2424,8 +2459,8 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 allowPromotion(a);
                 a.service.start();
                 awaitRole(a, EngineRole.FENCED);
-                TestUtils.assertContains(a.engine.getFenceReason(), "this node's copy of a table is not the one the object store holds [table=trades, dirName="
-                        + dirName + ", isWal=true, storeLastTxn=1]; bootstrap this node from a checkpoint copy");
+                TestUtils.assertContains(a.engine.getFenceReason(), " and restart it: [table=trades, dirName="
+                        + dirName + ", isWal=true, storeLastTxn=1]");
                 Assert.assertTrue(Files.exists(a.marker()));
                 assertWriteRefused(a.engine, "INSERT INTO trades VALUES ('2024-01-02', 3)");
             }
@@ -2818,18 +2853,26 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
         Files.writeString(node.confirmation(), String.join("\n", dirNames));
     }
 
-    // changes the type of a table of a stopped node while replication is off: the next load of the database,
-    // which this runs too, converts it
     private static void convertTable(String node, String table, String type) throws Exception {
+        convertTables(node, List.of(table), type);
+    }
+
+    // changes the type of tables of a stopped node while replication is off: the next load of the database,
+    // which this runs too, converts them
+    private static void convertTables(String node, List<String> tables, String type) throws Exception {
         final String dir = nodeDir(node);
         final DefaultTestCairoConfiguration configuration = new DefaultTestCairoConfiguration(dir + File.separator + "db", dir);
         try (CairoEngine engine = new CairoEngine(configuration)) {
             engine.load();
-            engine.execute("ALTER TABLE " + table + " SET TYPE " + type);
+            for (String table : tables) {
+                engine.execute("ALTER TABLE " + table + " SET TYPE " + type);
+            }
         }
         try (CairoEngine engine = new CairoEngine(configuration)) {
             engine.load();
-            Assert.assertEquals(type.equals("WAL"), engine.verifyTableName(table).isWal());
+            for (String table : tables) {
+                Assert.assertEquals(type.equals("WAL"), engine.verifyTableName(table).isWal());
+            }
         }
     }
 

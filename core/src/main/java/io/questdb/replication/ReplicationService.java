@@ -2008,9 +2008,11 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             }
             final TableToken token = localTable(t);
             if (token != null && !isSameHistory(t, token) && !confirmed.remove(t.getDirName())) {
-                unconfirmed.append(unconfirmed.isEmpty() ? "" : ", ").append("[table=").append(t.getTableName())
-                        .append(", dirName=").append(t.getDirName()).append(", isWal=").append(token.isWal())
-                        .append(", storeLastTxn=").append(t.getLastTxn()).append(']');
+                final String table = "[table=" + t.getTableName() + ", dirName=" + t.getDirName() + ", isWal=" + token.isWal()
+                        + ", storeLastTxn=" + t.getLastTxn() + ']';
+                // a record of its own: the log cuts one that lists many tables
+                LOG.critical().$("this node's copy of a table is not the one the object store holds ").$safe(table).$();
+                unconfirmed.append(unconfirmed.isEmpty() ? "" : ", ").append(table);
             }
         }
         for (String dirName : confirmed) {
@@ -2018,10 +2020,10 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
                     .$(": this node holds no other table under the name than the object store does [dirName=").$safe(dirName).I$();
         }
         if (!unconfirmed.isEmpty()) {
-            throw ReplicationException.divergence("this node's copy of a table is not the one the object store holds " + unconfirmed
+            throw ReplicationException.divergence("this node's copy of a table is not the one the object store holds"
                     + "; bootstrap this node from a checkpoint copy, or, if this node's copy is to replace the store's, write the dirName of each such"
                     + " table on a line of its own to a file " + END_TABLE_HISTORY_FILE + " in " + engine.getConfiguration().getInstallRoot()
-                    + " and restart it");
+                    + " and restart it: " + unconfirmed);
         }
     }
 

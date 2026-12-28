@@ -94,10 +94,10 @@ The S3 bucket:
     back, is no longer the table whose history the store holds. The primary does
     not end that history on its own: nothing on its disk tells a table converted
     since from an old copy on a disk that was rolled back. At its next start it
-    fences itself, names each such table and changes nothing in the store
+    fences itself, logs each such table and changes nothing in the store
     (guardrail 7). There are two ways out. If the store's table is the one to
     keep, bootstrap the node from a checkpoint copy. If this node's table is,
-    write the `dirName` of each table the message names, one per line, to a file
+    write the `dirName` of each table the log names, one per line, to a file
     `_end_table_history` in the node's install root and restart it.
   - The store's history of a confirmed table ends as the node becomes the
     primary. Replicas keep the rows they have and get nothing more for it, and

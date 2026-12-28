@@ -336,8 +336,9 @@ public class ReplicationDataTest extends AbstractReplicationTest {
                 awaitRole(node, EngineRole.FENCED);
                 TestUtils.assertContains(
                         ((ReplicatedCairoEngine) node.getEngine()).getFenceReason(),
-                        "this node's copy of a table is not the one the object store holds [table=c, dirName="
-                                + liveEntry(released, "c").getDirName() + ", isWal=false, storeLastTxn=1]; bootstrap this node from a checkpoint copy"
+                        "this node's copy of a table is not the one the object store holds; bootstrap this node from a checkpoint copy, or, if this node's copy is"
+                                + " to replace the store's, write the dirName of each such table on a line of its own to a file _end_table_history in "
+                                + r + " and restart it: [table=c, dirName=" + liveEntry(released, "c").getDirName() + ", isWal=false, storeLastTxn=1]"
                 );
                 node.assertSql("SELECT count() n FROM c", "n\n1\n");
             }
