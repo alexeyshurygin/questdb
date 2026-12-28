@@ -323,12 +323,19 @@ cleaner (`replication.primary.cleaner.*`) looks at the newest
 `replication.primary.cleaner.backup.window.count` checkpoints of every instance
 that recorded at least that many, and deletes a table's history up to the
 oldest of them, raising the table's first transaction in the index before it
-deletes anything. It deletes dropped tables after
+deletes anything. Each record names the table's history by its create timestamp,
+not only by its directory: a table converted to non-WAL and back numbers its
+transactions from 1 again, and a checkpoint of the old history covers nothing of
+the new one. A history that one of those checkpoints does not hold keeps
+everything. The cleaner deletes dropped tables after
 `replication.primary.cleaner.dropped.table.cooloff`. Until an instance records
 that many checkpoints, nothing is cleaned: a store whose nodes never run
 `CHECKPOINT RELEASE` grows without limit. An instance that is gone keeps
 holding history back until its `_checkpoints/<instance id>` object is deleted
-by hand. Once the index no longer names the objects a run is about to delete,
+by hand. Records written before this version have no create timestamp and cover no
+history: they hold everything back until newer checkpoints of the same instance
+push them out of the window. An earlier version cannot read the records of this
+one and ignores them, so upgrade the primary, whose cleaner reads them, first. Once the index no longer names the objects a run is about to delete,
 the cleaner lists them in `_deletes/<instance id>` and deletes that list when
 they are all gone. A deletion that fails, or that a stop cuts short, stays on
 the list: the next run retries it, and so does the first cleaner run of the

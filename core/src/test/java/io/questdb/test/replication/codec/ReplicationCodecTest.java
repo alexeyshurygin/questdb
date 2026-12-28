@@ -53,38 +53,64 @@ public class ReplicationCodecTest extends AbstractTest {
         assertHistoryCorrupt("qdb-checkpoint-history 1\ncheckpoint 1 1\nt a\nend\n", "corrupt checkpoint history [line=3, error=unexpected table record]");
         assertHistoryCorrupt("qdb-checkpoint-history 1\ncheckpoint 1 1\nt a 1 2\nend\n", "corrupt checkpoint history [line=3, error=unexpected table record]");
         assertHistoryCorrupt("qdb-checkpoint-history 1\ncheckpoint 1 1\nt\nend\n", "corrupt checkpoint history [line=3, error=unexpected table record]");
-        final byte[] good = "qdb-checkpoint-history 1\ncheckpoint 1 1\nt a 1\nend\n".getBytes(StandardCharsets.UTF_8);
-        Assert.assertEquals(1, CheckpointHistory.decode(good, 0, good.length).getCheckpoints().get(0).getSeqTxn("a"));
+        assertHistoryCorrupt("qdb-checkpoint-history 2\ncheckpoint 1 1\nt a 1\nend\n", "corrupt checkpoint history [line=3, error=unexpected table record]");
+        assertHistoryCorrupt("qdb-checkpoint-history 2\ncheckpoint 1 1\nt a 1 2 3\nend\n", "corrupt checkpoint history [line=3, error=unexpected table record]");
+        assertHistoryCorrupt("qdb-checkpoint-history 2\ncheckpoint 1 1\nt a 1 x\nend\n", "corrupt checkpoint history [line=3, error=invalid number]");
+        final byte[] good = "qdb-checkpoint-history 2\ncheckpoint 1 1\nt a 1 2\nend\n".getBytes(StandardCharsets.UTF_8);
+        Assert.assertEquals(1, CheckpointHistory.decode(good, 0, good.length).getCheckpoints().get(0).getSeqTxn("a", 2));
+    }
+
+    @Test
+    public void testCheckpointHistoryOfVersion1NamesNoTableHistory() {
+        final byte[] v1 = "qdb-checkpoint-history 1\ncheckpoint 100 2\nt t~1 5\nt u~2 7\nend\n".getBytes(StandardCharsets.UTF_8);
+        final CheckpointHistory h = CheckpointHistory.decode(v1, 0, v1.length);
+        final CheckpointHistory.Checkpoint c = h.getCheckpoints().get(0);
+        Assert.assertEquals(100, c.getTimestamp());
+        Assert.assertEquals(2, c.getTableCount());
+        Assert.assertEquals(-1, c.getSeqTxn("t~1", 0));
+        Assert.assertEquals(-1, c.getSeqTxn("t~1", 1_700_000_000_000_000L));
+        // a new checkpoint joins the old ones in one history, and the old ones still name none
+        final CheckpointHistory.Checkpoint next = new CheckpointHistory.Checkpoint(200);
+        next.addTable("t~1", 9, 6);
+        h.add(next);
+        final byte[] v2 = h.encode();
+        Assert.assertEquals(
+                "qdb-checkpoint-history 2\ncheckpoint 100 2\nt t~1 5 0\nt u~2 7 0\ncheckpoint 200 1\nt t~1 6 9\nend\n",
+                new String(v2, StandardCharsets.UTF_8)
+        );
+        final CheckpointHistory d = CheckpointHistory.decode(v2, 0, v2.length);
+        Assert.assertEquals(-1, d.getCheckpoints().get(0).getSeqTxn("t~1", 9));
+        Assert.assertEquals(6, d.getCheckpoints().get(1).getSeqTxn("t~1", 9));
     }
 
     @Test
     public void testCheckpointHistoryRoundTripAndCorruption() {
         final CheckpointHistory h = new CheckpointHistory();
         final CheckpointHistory.Checkpoint c1 = new CheckpointHistory.Checkpoint(100);
-        c1.addTable("t~1", 5);
-        c1.addTable("ü n~2", 7);
+        c1.addTable("t~1", 11, 5);
+        c1.addTable("ü n~2", 12, 7);
         h.add(c1);
         h.add(new CheckpointHistory.Checkpoint(200));
         final CheckpointHistory.Checkpoint c3 = new CheckpointHistory.Checkpoint(300);
-        c3.addTable("t~1", 9);
+        c3.addTable("t~1", 13, 9);
         h.add(c3);
         final byte[] bytes = h.encode();
         Assert.assertEquals(
-                "qdb-checkpoint-history 1\ncheckpoint 100 2\nt t~1 5\nt %c3%bc%20n~2 7\ncheckpoint 200 0\ncheckpoint 300 1\nt t~1 9\nend\n",
+                "qdb-checkpoint-history 2\ncheckpoint 100 2\nt t~1 5 11\nt %c3%bc%20n~2 7 12\ncheckpoint 200 0\ncheckpoint 300 1\nt t~1 9 13\nend\n",
                 new String(bytes, StandardCharsets.UTF_8)
         );
         final CheckpointHistory d = CheckpointHistory.decode(bytes, 0, bytes.length);
         Assert.assertEquals(3, d.getCheckpoints().size());
-        Assert.assertEquals(7, d.getCheckpoints().get(0).getSeqTxn("ü n~2"));
-        Assert.assertEquals(-1, d.getCheckpoints().get(1).getSeqTxn("t~1"));
+        Assert.assertEquals(7, d.getCheckpoints().get(0).getSeqTxn("ü n~2", 12));
+        Assert.assertEquals(-1, d.getCheckpoints().get(1).getSeqTxn("t~1", 11));
         Assert.assertEquals(300, d.getCheckpoints().get(2).getTimestamp());
         d.keepLatest(2);
         Assert.assertEquals(2, d.getCheckpoints().size());
         Assert.assertEquals(200, d.getCheckpoints().get(0).getTimestamp());
-        Assert.assertEquals(1, d.getCheckpoints().get(1).getTables().size());
+        Assert.assertEquals(1, d.getCheckpoints().get(1).getTableCount());
 
         assertHistoryCorrupt("", "not a checkpoint history");
-        assertHistoryCorrupt("qdb-checkpoint-history 2\nend\n", "not a checkpoint history");
+        assertHistoryCorrupt("qdb-checkpoint-history 3\nend\n", "not a checkpoint history");
         assertHistoryCorrupt("qdb-checkpoint-history 1\n", "checkpoint history is incomplete");
         assertHistoryCorrupt("qdb-checkpoint-history 1\nend\nx\n", "corrupt checkpoint history [line=3, error=content after end]");
         assertHistoryCorrupt("qdb-checkpoint-history 1\ncheckpoint 1 1\nend\n", "corrupt checkpoint history [line=3, error=checkpoint lacks tables]");

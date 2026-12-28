@@ -741,22 +741,37 @@ public class ReplicaApplyTest extends AbstractTest {
                 final WalCleaner cleaner = new WalCleaner(new ReplicationConfigurationImpl().setCleanerBackupWindowCount(2), store);
 
                 // no instance kept two checkpoints yet: nothing may be cleaned
-                Assert.assertNull(cleaner.computeCutoffs(pw));
-                putHistory(store, pw, "one-checkpoint", checkpoint(dir, 3));
+                Assert.assertEquals(java.util.List.of(), cleaner.loadKeptCheckpoints(pw));
+                Assert.assertEquals(0, WalCleaner.getCutoff(java.util.List.of(), entry));
+                putHistory(store, pw, "one-checkpoint", checkpoint(entry, 3));
                 store.putRaw(StoreKeys.checkpointHistory("unreadable"), envelope(pw, raw -> raw.putStr("not a checkpoint history")));
-                Assert.assertNull(cleaner.computeCutoffs(pw));
+                Assert.assertEquals(java.util.List.of(), cleaner.loadKeptCheckpoints(pw));
 
                 // two instances with two checkpoints each: a table is needed from the oldest kept
                 // checkpoint on, and one that a kept checkpoint lacks is needed whole
-                putHistory(store, pw, "a", checkpoint(dir, 1), checkpoint(dir, 2), checkpoint(dir, 3));
-                final CheckpointHistory.Checkpoint withOther = checkpoint(dir, 3);
-                withOther.addTable("other~9", 5);
-                putHistory(store, pw, "b", withOther, checkpoint(dir, 3));
-                final java.util.Map<String, Long> cutoffs = cleaner.computeCutoffs(pw);
-                Assert.assertNotNull(cutoffs);
-                Assert.assertEquals(2, cutoffs.size());
-                Assert.assertEquals(2L, (long) cutoffs.get(dir));
-                Assert.assertEquals(0L, (long) cutoffs.get("other~9"));
+                putHistory(store, pw, "a", checkpoint(entry, 1), checkpoint(entry, 2), checkpoint(entry, 3));
+                final CheckpointHistory.Checkpoint withOther = checkpoint(entry, 3);
+                withOther.addTable("other~9", 100, 5);
+                putHistory(store, pw, "b", withOther, checkpoint(entry, 3));
+                final java.util.List<CheckpointHistory.Checkpoint> kept = cleaner.loadKeptCheckpoints(pw);
+                Assert.assertEquals(4, kept.size());
+                Assert.assertEquals(2, WalCleaner.getCutoff(kept, entry));
+                Assert.assertEquals(0, WalCleaner.getCutoff(kept, new IndexTable().of(9, 100, "other~9", "other", IndexTable.KIND_TABLE, 2)));
+                // so is a table whose directory had another history at the checkpoints, or one no record names
+                Assert.assertEquals(0, WalCleaner.getCutoff(kept, new IndexTable().of(entry.getTableId(), entry.getCreateTimestamp() + 1, dir, "t",
+                        IndexTable.KIND_TABLE, 2)));
+                Assert.assertEquals(0, WalCleaner.getCutoff(kept, new IndexTable().of(entry.getTableId(), 0, dir, "t", IndexTable.KIND_TABLE, 2)));
+
+                // An instance of an earlier version recorded no create timestamps. Its checkpoints count, and as
+                // nobody can tell which history they hold, they free nothing.
+                final String version1 = "qdb-checkpoint-history 1\ncheckpoint 1 1\nt " + dir + " 3\ncheckpoint 2 1\nt " + dir + " 3\nend\n";
+                store.putRaw(StoreKeys.checkpointHistory("c"), envelope(pw, raw -> {
+                    final byte[] text = version1.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    raw.putBytes(text, 0, text.length);
+                }));
+                final java.util.List<CheckpointHistory.Checkpoint> withVersion1 = cleaner.loadKeptCheckpoints(pw);
+                Assert.assertEquals(6, withVersion1.size());
+                Assert.assertEquals(0, WalCleaner.getCutoff(withVersion1, entry));
 
                 // the table holds txns 1..3 in parts of two: part 0 goes once a checkpoint covers txn 2
                 Assert.assertNull(cleaner.planTable(entry, 1, pw));
@@ -830,9 +845,9 @@ public class ReplicaApplyTest extends AbstractTest {
         TestUtils.assertContains(r.getStaleReason(), message);
     }
 
-    private static CheckpointHistory.Checkpoint checkpoint(String tableDir, long seqTxn) {
+    private static CheckpointHistory.Checkpoint checkpoint(IndexTable t, long seqTxn) {
         final CheckpointHistory.Checkpoint c = new CheckpointHistory.Checkpoint(seqTxn * 1_000_000L);
-        c.addTable(tableDir, seqTxn);
+        c.addTable(t.getDirName(), t.getCreateTimestamp(), seqTxn);
         return c;
     }
 

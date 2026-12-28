@@ -39,6 +39,7 @@ import io.questdb.replication.ReplicationConfigurationImpl;
 import io.questdb.replication.ReplicationRole;
 import io.questdb.replication.ReplicationService;
 import io.questdb.replication.StoreKeys;
+import io.questdb.replication.TxnLogReader;
 import io.questdb.replication.codec.CheckpointHistory;
 import io.questdb.replication.codec.IndexTable;
 import io.questdb.replication.codec.NativeBuffer;
@@ -107,8 +108,17 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
             final MemoryObjectStore store = new MemoryObjectStore();
             try (Node node = newNode("r", replicaConfig(), store)) {
                 node.service.start();
+                node.engine.execute("CREATE TABLE 'sys.a' (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                final String dir = node.engine.verifyTableName("sys.a").getDirName();
+                final long createTimestamp;
+                try (TxnLogReader reader = new TxnLogReader(TestFilesFacadeImpl.INSTANCE)) {
+                    createTimestamp = reader.of(node.engine.getConfiguration().getDbRoot(), dir).getCreateTimestamp();
+                }
+                Assert.assertTrue(createTimestamp > 0);
                 final CharSequenceLongHashMap tables = new CharSequenceLongHashMap();
-                tables.put("a~1", 5);
+                tables.put(dir, 5);
+                // a table that is gone by now: the checkpoint cannot name the history it holds of it
+                tables.put("gone~9", 7);
                 // tables the checkpoint holds no transaction of
                 tables.put("b~2", Numbers.LONG_NULL);
                 tables.put("c~3", -1);
@@ -120,8 +130,11 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 Assert.assertEquals(1, history.getCheckpoints().size());
                 final CheckpointHistory.Checkpoint checkpoint = history.getCheckpoints().get(0);
                 Assert.assertEquals(1_000_000L, checkpoint.getTimestamp());
-                Assert.assertEquals(1, checkpoint.getTables().size());
-                Assert.assertEquals(5, checkpoint.getSeqTxn("a~1"));
+                Assert.assertEquals(2, checkpoint.getTableCount());
+                Assert.assertEquals(5, checkpoint.getSeqTxn(dir, createTimestamp));
+                Assert.assertEquals(-1, checkpoint.getSeqTxn(dir, createTimestamp + 1));
+                Assert.assertEquals(-1, checkpoint.getSeqTxn("gone~9", 0));
+                TestUtils.assertContains(new String(text, StandardCharsets.UTF_8), "\nt gone~9 7 0\n");
             }
         });
     }
@@ -177,7 +190,7 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 Assert.assertEquals(2, countKeys(store, keepSeq));
                 // a backup holds every transaction of the table; with checkpoints as the cleaner's source,
                 // the cleaner would free all of its history
-                putCheckpointHistory(store, checkpoint(node.engine.verifyTableName("keep").getDirName(), 4));
+                putCheckpointHistory(store, checkpoint(entry(readIndex(store), "keep"), 4));
 
                 // g0: the commit that removes the table from the index fails, and so does its retry in the
                 // next run; g1: the commit fails with an error the cleaner does not expect
@@ -308,8 +321,8 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 final int goneObjects = countKeys(store, gonePrefix);
                 // The only backup holds "covered" at transaction 5. When the backup ran, "empty" had no
                 // transaction yet and "uncovered" did not exist.
-                final CheckpointHistory.Checkpoint backup = checkpoint(node.engine.verifyTableName("covered").getDirName(), 5);
-                backup.addTable(node.engine.verifyTableName("empty").getDirName(), 0);
+                final CheckpointHistory.Checkpoint backup = checkpoint(entry(uploaded, "covered"), 5);
+                backup.addTable(entry(uploaded, "empty").getDirName(), entry(uploaded, "empty").getCreateTimestamp(), 0);
                 putCheckpointHistory(store, backup);
 
                 // the backup holds transactions 1..4 of "covered": its first two parts go
@@ -324,6 +337,56 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 // the same runs left the dropped table alone: it is still cooling off
                 Assert.assertTrue(entry(cleaned, "gone").isDropped());
                 Assert.assertEquals(goneObjects, countKeys(store, gonePrefix));
+            }
+        });
+    }
+
+    @Test
+    public void testCleanerKeepsAHistoryThatNoKeptCheckpointHolds() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final MemoryObjectStore store = new MemoryObjectStore();
+            final AtomicInteger cleanerRuns = new AtomicInteger();
+            store.setFaultHook((op, key) -> {
+                if (op.equals("list") && key.equals(StoreKeys.CHECKPOINTS_PREFIX)) {
+                    cleanerRuns.incrementAndGet();
+                }
+            });
+            final java.util.function.Supplier<ReplicationConfigurationImpl> config = () -> primaryConfig()
+                    .setSequencerPartTxnCount(2)
+                    .setCleanerEnabled(true)
+                    .setCleanerInterval(20)
+                    .setCleanerBackupWindowCount(1);
+            final String dir;
+            try (Node node = newNode("p", config.get(), store)) {
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                dir = createUploaded(node, store, "t");
+                recordCheckpoint(node, store, dir, 500);
+            }
+            convertTable("p", "t", "BYPASS WAL");
+            convertTable("p", "t", "WAL");
+            try (Node node = newNode("p", config.get(), store)) {
+                confirmEndOfHistory(node, dir);
+                node.service.start();
+                awaitRole(node, EngineRole.PRIMARY);
+                for (int i = 1; i <= 5; i++) {
+                    node.engine.execute("INSERT INTO t VALUES ('2024-02-0" + i + "', " + i + ')');
+                }
+                TestUtils.assertEventually(() -> Assert.assertEquals(5, liveEntry(readIndex(store), "t").getLastTxn()), 30);
+                final IndexTable restarted = liveEntry(readIndex(store), "t");
+                final String seq = StoreKeys.tablePrefix(restarted.getKey()) + "seq/";
+                // The kept checkpoint names the same directory at transaction 500, of the history that ended. A
+                // node restored from it needs every transaction of the new one.
+                final int runs = cleanerRuns.get();
+                TestUtils.assertEventually(() -> Assert.assertTrue(cleanerRuns.get() >= runs + 3), 30);
+                Assert.assertEquals(3, countKeys(store, seq));
+                Assert.assertEquals(1, liveEntry(readIndex(store), "t").getFirstTxn());
+                // a checkpoint of the new history covers it
+                recordCheckpoint(node, store, dir, 5);
+                TestUtils.assertEventually(() -> {
+                    Assert.assertEquals(5, liveEntry(readIndex(store), "t").getFirstTxn());
+                    Assert.assertEquals(1, countKeys(store, seq));
+                }, 30);
             }
         });
     }
@@ -366,7 +429,7 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
                 Assert.assertEquals(4, entry(readIndex(store), "t").getLastTxn());
                 // A backup holds transactions 1..4, which would free parts 0 and 1. The cleaner leaves the table
                 // alone while it has a batch that no index names.
-                putCheckpointHistory(store, checkpoint(node.engine.verifyTableName("t").getDirName(), 4));
+                putCheckpointHistory(store, checkpoint(entry(readIndex(store), "t"), 4));
                 final int readsAtBackup = cutoffReads.get();
                 TestUtils.assertEventually(() -> Assert.assertTrue(cutoffReads.get() >= readsAtBackup + 2), 30);
                 Assert.assertEquals(3, countKeys(store, seq));
@@ -2564,10 +2627,16 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
         }, 30);
     }
 
-    private static CheckpointHistory.Checkpoint checkpoint(String tableDir, long seqTxn) {
+    private static CheckpointHistory.Checkpoint checkpoint(IndexTable t, long seqTxn) {
         final CheckpointHistory.Checkpoint c = new CheckpointHistory.Checkpoint(seqTxn * 1_000_000L);
-        c.addTable(tableDir, seqTxn);
+        c.addTable(t.getDirName(), t.getCreateTimestamp(), seqTxn);
         return c;
+    }
+
+    // how many checkpoints the history under the key holds; 0 when there is none
+    private static int checkpointCount(MemoryObjectStore store, String key) {
+        final byte[] text = readObject(store, key);
+        return text == null ? 0 : CheckpointHistory.decode(text, 0, text.length).getCheckpoints().size();
     }
 
     // runs close() on a thread of its own and returns once close() has told the coordinator to stop
@@ -2799,6 +2868,16 @@ public class ReplicationRoundEdgeCaseTest extends AbstractTest {
     private static ReplicationIndex readIndex(MemoryObjectStore store) {
         final byte[] text = readObject(store, IndexClient.INDEX_KEY);
         return text != null ? ReplicationIndex.decode(text, 0, text.length) : null;
+    }
+
+    // the node releases a checkpoint that holds the table at the transaction; returns once the store has the record
+    private static void recordCheckpoint(Node node, MemoryObjectStore store, String dirName, long seqTxn) throws Exception {
+        final String key = StoreKeys.checkpointHistory(node.service.getInstanceId());
+        final int count = checkpointCount(store, key);
+        final CharSequenceLongHashMap tables = new CharSequenceLongHashMap();
+        tables.put(dirName, seqTxn);
+        node.service.onCheckpointReleased(1_000_000L * seqTxn, tables);
+        TestUtils.assertEventually(() -> Assert.assertEquals(count + 1, checkpointCount(store, key)), 30);
     }
 
     // the content of an object the replication services wrote, read past the store's fault hook; null when absent

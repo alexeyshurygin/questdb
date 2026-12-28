@@ -38,10 +38,8 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 
 /**
  * The primary's WAL cleaner: works out which objects no node can need any more and which index
@@ -63,18 +61,30 @@ public class WalCleaner {
     }
 
     /**
-     * Per table directory, the last transaction no kept checkpoint needs from the store; null when no
-     * instance kept enough checkpoints yet. A table missing from a kept checkpoint needs all of its
-     * history, so its cutoff is 0.
+     * The last transaction of the table's history that none of the checkpoints needs from the store. A
+     * checkpoint that does not hold this very history needs all of it, whatever other history the
+     * directory had then: the cutoff is 0.
      */
-    public @Nullable Map<String, Long> computeCutoffs(@NotNull ReplicationWorker worker) {
+    public static long getCutoff(@NotNull List<CheckpointHistory.Checkpoint> checkpoints, @NotNull IndexTable entry) {
+        long cutoff = checkpoints.isEmpty() ? 0 : Long.MAX_VALUE;
+        for (CheckpointHistory.Checkpoint c : checkpoints) {
+            cutoff = Math.min(cutoff, Math.max(0, c.getSeqTxn(entry.getDirName(), entry.getCreateTimestamp())));
+        }
+        return cutoff;
+    }
+
+    /**
+     * The checkpoints a node may still be restored from: the newest ones of every instance that recorded
+     * at least as many as the backup window has. Empty when no instance did yet.
+     */
+    public @NotNull List<CheckpointHistory.Checkpoint> loadKeptCheckpoints(@NotNull ReplicationWorker worker) {
         final List<String> keys = new ArrayList<>();
         store.list(StoreKeys.CHECKPOINTS_PREFIX, null, (key, size) -> {
             keys.add(key);
             return true;
         });
         final int window = config.getCleanerBackupWindowCount();
-        final List<List<CheckpointHistory.Checkpoint>> windows = new ArrayList<>();
+        final List<CheckpointHistory.Checkpoint> kept = new ArrayList<>();
         final NativeBuffer buf = worker.getBuffer();
         for (String key : keys) {
             if (!worker.getIo().get(key, buf)) {
@@ -91,30 +101,10 @@ public class WalCleaner {
             }
             final List<CheckpointHistory.Checkpoint> all = history.getCheckpoints();
             if (all.size() >= window) {
-                windows.add(all.subList(all.size() - window, all.size()));
+                kept.addAll(all.subList(all.size() - window, all.size()));
             }
         }
-        if (windows.isEmpty()) {
-            return null;
-        }
-        final Map<String, Long> cutoffs = new HashMap<>();
-        // a table missing from any kept checkpoint gets 0; collect every dir named anywhere first
-        final HashSet<String> dirs = new HashSet<>();
-        for (List<CheckpointHistory.Checkpoint> w : windows) {
-            for (CheckpointHistory.Checkpoint c : w) {
-                dirs.addAll(c.getTables().keySet());
-            }
-        }
-        for (String dir : dirs) {
-            long cutoff = Long.MAX_VALUE;
-            for (List<CheckpointHistory.Checkpoint> w : windows) {
-                for (CheckpointHistory.Checkpoint c : w) {
-                    cutoff = Math.min(cutoff, Math.max(0, c.getSeqTxn(dir)));
-                }
-            }
-            cutoffs.put(dir, cutoff);
-        }
-        return cutoffs;
+        return kept;
     }
 
     /**

@@ -2255,21 +2255,23 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
             loadDeleteLists(w);
             isDeleteListsLoaded = true;
         }
-        final Map<String, Long> cutoffs = config.isCleanerCheckpointSource() ? cleaner.computeCutoffs(w) : null;
+        final List<io.questdb.replication.codec.CheckpointHistory.Checkpoint> checkpoints = config.isCleanerCheckpointSource()
+                ? cleaner.loadKeptCheckpoints(w)
+                : List.of();
         // what earlier runs could not delete goes first: no index names those objects any more, so no
         // later plan would find them
         final List<String> keys = new ArrayList<>(pendingDeletes);
         pendingDeletes.clear();
         boolean isIndexChanged = false;
         try {
-            if (cutoffs != null) {
+            if (!checkpoints.isEmpty()) {
                 for (TableUploader u : uploaders.values()) {
                     synchronized (u) {
                         if (u.isDropCommitted() || u.hasPending()) {
                             continue;
                         }
-                        final Long cutoff = cutoffs.get(u.getEntry().getDirName());
-                        if (cutoff == null || cutoff <= 0) {
+                        final long cutoff = WalCleaner.getCutoff(checkpoints, u.getEntry());
+                        if (cutoff <= 0) {
                             continue;
                         }
                         final WalCleaner.TablePlan plan = cleaner.planTable(u.getEntry(), cutoff, w);
@@ -2473,14 +2475,29 @@ public class ReplicationService implements QuietCloseable, ReplicationWalListene
         }
     }
 
+    // Names the history a released checkpoint holds. Only a restart converts a table, and a checkpoint does
+    // not outlive one, so the log on disk is still the one of the checkpoint; 0 when it is gone or unreadable.
+    private long checkpointedCreateTimestamp(TxnLogReader reader, CharSequence dirName) {
+        try {
+            return reader.of(engine.getConfiguration().getDbRoot(), dirName).getCreateTimestamp();
+        } catch (CairoException e) {
+            LOG.info().$("could not read which history of a table the checkpoint holds, the cleaner keeps all of it [dirName=")
+                    .$safe(dirName).$(", error=").$safe(e.getFlyweightMessage()).I$();
+            return 0;
+        }
+    }
+
     private void recordCheckpoint(long timestampMicros, io.questdb.std.CharSequenceLongHashMap tableDirNamesToSeqTxn) {
         final io.questdb.replication.codec.CheckpointHistory.Checkpoint c = new io.questdb.replication.codec.CheckpointHistory.Checkpoint(timestampMicros);
         final ObjList<CharSequence> keys = tableDirNamesToSeqTxn.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            final CharSequence dir = keys.getQuick(i);
-            final long seqTxn = tableDirNamesToSeqTxn.get(dir);
-            if (seqTxn != io.questdb.std.Numbers.LONG_NULL && seqTxn >= 0) {
-                c.addTable(dir.toString(), seqTxn);
+        // the thread that releases the checkpoint has no worker context
+        try (TxnLogReader reader = new TxnLogReader(engine.getConfiguration().getFilesFacade())) {
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                final CharSequence dir = keys.getQuick(i);
+                final long seqTxn = tableDirNamesToSeqTxn.get(dir);
+                if (seqTxn != io.questdb.std.Numbers.LONG_NULL && seqTxn >= 0) {
+                    c.addTable(dir.toString(), checkpointedCreateTimestamp(reader, dir), seqTxn);
+                }
             }
         }
         pendingCheckpoints.add(c);

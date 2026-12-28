@@ -37,24 +37,28 @@ import java.util.Map;
  * The checkpoint history of one instance: for each checkpoint it took, when, and the sequencer
  * transaction every replicated table had then. A node restored from such a checkpoint needs from the
  * object store only the transactions after those, which is what lets the WAL cleaner delete older
- * ones. Serialized as UTF-8 text:
+ * ones. A table directory can hold one history after another, each numbered from 1, so a record also
+ * names the history by the create timestamp of its sequencer. Serialized as UTF-8 text:
  * <pre>
- * qdb-checkpoint-history 1
+ * qdb-checkpoint-history 2
  * checkpoint &lt;timestamp micros&gt; &lt;table count&gt;
- * t &lt;table dir name, percent-encoded&gt; &lt;seq txn&gt;
+ * t &lt;table dir name, percent-encoded&gt; &lt;seq txn&gt; &lt;create timestamp&gt;
  * ...
  * end
  * </pre>
+ * Version 1 has no create timestamp. Its records decode with timestamp 0, as does a record whose
+ * sequencer log could not be read: it says nothing about any history, see {@link Checkpoint#getSeqTxn}.
  */
 public final class CheckpointHistory {
-    public static final int FORMAT_VERSION = 1;
+    public static final int FORMAT_VERSION = 2;
     private static final String HEADER = "qdb-checkpoint-history";
     private final List<Checkpoint> checkpoints = new ArrayList<>();
 
     public static @NotNull CheckpointHistory decode(byte @NotNull [] data, int offset, int length) {
         final CheckpointHistory h = new CheckpointHistory();
         final String[] lines = new String(data, offset, length, StandardCharsets.UTF_8).split("\n", -1);
-        if (lines.length < 2 || !(HEADER + ' ' + FORMAT_VERSION).equals(lines[0])) {
+        final boolean isVersion1 = (HEADER + " 1").equals(lines[0]);
+        if (lines.length < 2 || !isVersion1 && !(HEADER + ' ' + FORMAT_VERSION).equals(lines[0])) {
             throw new ReplicationIndex.IndexFormatException("not a checkpoint history");
         }
         Checkpoint current = null;
@@ -85,10 +89,10 @@ public final class CheckpointHistory {
                     h.checkpoints.add(current);
                 }
                 case "t" -> {
-                    if (current == null || expected == 0 || f.length != 3) {
+                    if (current == null || expected == 0 || f.length != (isVersion1 ? 3 : 4)) {
                         throw corrupt(i + 1, "unexpected table record");
                     }
-                    current.tables.put(ReplicationIndex.unescape(f[1], i + 1), parseLong(f[2], i + 1));
+                    current.addTable(ReplicationIndex.unescape(f[1], i + 1), isVersion1 ? 0 : parseLong(f[3], i + 1), parseLong(f[2], i + 1));
                     expected--;
                 }
                 case "end" -> {
@@ -115,8 +119,9 @@ public final class CheckpointHistory {
         b.append(HEADER).append(' ').append(FORMAT_VERSION).append('\n');
         for (Checkpoint c : checkpoints) {
             b.append("checkpoint ").append(c.timestamp).append(' ').append(c.tables.size()).append('\n');
-            for (Map.Entry<String, Long> e : c.tables.entrySet()) {
-                b.append("t ").append(ReplicationIndex.escape(e.getKey())).append(' ').append(e.getValue()).append('\n');
+            for (Map.Entry<String, TableState> e : c.tables.entrySet()) {
+                b.append("t ").append(ReplicationIndex.escape(e.getKey())).append(' ').append(e.getValue().seqTxn)
+                        .append(' ').append(e.getValue().createTimestamp).append('\n');
             }
         }
         b.append("end\n");
@@ -149,31 +154,39 @@ public final class CheckpointHistory {
     }
 
     public static final class Checkpoint {
-        private final LinkedHashMap<String, Long> tables = new LinkedHashMap<>();
+        private final LinkedHashMap<String, TableState> tables = new LinkedHashMap<>();
         private final long timestamp;
 
         public Checkpoint(long timestamp) {
             this.timestamp = timestamp;
         }
 
-        public void addTable(@NotNull String tableDir, long seqTxn) {
-            tables.put(tableDir, seqTxn);
+        /**
+         * @param createTimestamp when the table's sequencer was created, 0 when that is not known
+         */
+        public void addTable(@NotNull String tableDir, long createTimestamp, long seqTxn) {
+            tables.put(tableDir, new TableState(createTimestamp, seqTxn));
         }
 
         /**
-         * The table's sequencer transaction at the checkpoint, -1 when the table was not part of it.
+         * The sequencer transaction that the table history had at the checkpoint, -1 when the checkpoint
+         * does not hold it: the table was not part of it, had another history then, or the record does
+         * not name the history.
          */
-        public long getSeqTxn(@NotNull String tableDir) {
-            final Long v = tables.get(tableDir);
-            return v == null ? -1 : v;
+        public long getSeqTxn(@NotNull String tableDir, long createTimestamp) {
+            final TableState state = tables.get(tableDir);
+            return state == null || createTimestamp == 0 || state.createTimestamp != createTimestamp ? -1 : state.seqTxn;
         }
 
-        public @NotNull Map<String, Long> getTables() {
-            return tables;
+        public int getTableCount() {
+            return tables.size();
         }
 
         public long getTimestamp() {
             return timestamp;
         }
+    }
+
+    private record TableState(long createTimestamp, long seqTxn) {
     }
 }
